@@ -56,6 +56,11 @@ curl http://127.0.0.1:8766/metrics
 `{"state":"unavailable","tok_s":null,"recent":[]}` while it is down or slow; in default mode any
 other path is `404`. PowerShell alternative: `Invoke-RestMethod http://127.0.0.1:8766/metrics`.
 
+## Testing
+
+From the repo root: `python -m unittest -v test_controls`. Standard library only; it spins up a
+loopback test server over temporary files with a mocked launch — no real Basalt or GPU needed.
+
 ## Lifecycle mode (opt-in)
 
 Nothing changes unless `BAPEPPER_TOKEN` is set in the wrapper's environment at startup. With it,

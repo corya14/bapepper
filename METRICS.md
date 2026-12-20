@@ -208,6 +208,9 @@ Semantics:
 - **Profile names are `"<model alias> / <profile alias>"`** — e.g. `qwen4-35b-a3b-nvfp4 / 64k`.
   That exact string is what `GET /profiles` lists, what the `./bapepper load` menu shows, and
   what `POST /load` expects; the profile alias alone (`64k`) is only ever part of that menu name.
+  `./bapepper list` is the same names in one shot: an authenticated `GET /profiles` that prints
+  them in menu order, then exits — no prompt, and no state change whether the model is loaded
+  or unloaded.
 - **Profiles are read once at startup** — editing `profiles.json` needs a wrapper restart.
 - **Unload is two steps:** first Basalt's own `/pause` with `{"unload": true}`; only once Basalt
   confirms `unloaded` (or `not loaded`) does the wrapper stop the process tree **it** started (on

@@ -8,6 +8,7 @@
 *.safetensors
 *.bin
 basalt_config*.json
+/profiles.json
 conversations/
 *.log
 .env

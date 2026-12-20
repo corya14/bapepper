@@ -1,10 +1,11 @@
 # Basalt Metrics API — `run_basalt.py`
 
-A small read-only wrapper around the Basalt inference server. It launches Basalt (`basalt serve
---config basalt_config.json`) and exposes one endpoint, `GET /metrics`, that answers with a JSON
-snapshot of live server state and the most recent finished requests — nothing else. Intended for
-dashboards and monitoring; it never mutates server state and never carries prompts, replies, logs,
-or file paths.
+A small wrapper around the Basalt inference server. It launches Basalt (`basalt serve
+--config basalt_config.json`) and by default exposes one endpoint, `GET /metrics`, that answers
+with a JSON snapshot of live server state and the most recent finished requests — nothing else.
+Intended for dashboards and monitoring; the metrics snapshot never mutates server state and
+never carries prompts, replies, logs, or file paths. With an opt-in token it also exposes
+token-protected load/unload controls ([below](#lifecycle-controls-opt-in)).
 
 ## Starting it
 
@@ -30,9 +31,11 @@ GET /metrics
 | Same machine | `http://127.0.0.1:8766/metrics` |
 | LAN | `http://basalt-host:8766/metrics` |
 
-Substitute `basalt-host` with the Basalt machine's LAN hostname or IP address. Any other path
-answers `404` — the standard HTML error page, not JSON. The `200` and `503` answers carry
-`Content-Type: application/json` and `Cache-Control: no-store`.
+Substitute `basalt-host` with the Basalt machine's LAN hostname or IP address. In default mode
+(no `BAPEPPER_TOKEN`) the control paths (`/profiles`, `/load`, `/unload`) answer `404` with the
+JSON body `{"error":"Model controls are disabled."}`; any other unknown path answers `404` with
+the standard HTML error page. The `200` and `503` answers carry `Content-Type: application/json`
+and `Cache-Control: no-store`.
 
 ### Polling and curl
 
@@ -146,18 +149,76 @@ A `503` is a transport/liveness answer, not a load answer: an idle Basalt still 
 `503` result is cached for the same 0.5 s, so treat it as "check on Basalt", and keep polling —
 it clears on the next successful upstream read.
 
+## Lifecycle controls (opt-in)
+
+Set `BAPEPPER_TOKEN` in the wrapper's environment before starting it — at least 24 printable
+ASCII characters, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The
+wrapper then also requires `profiles.json` in the repository root (next to `run_basalt.py`) and
+a base config with exactly one entry in `models`. Without the variable, everything above is the
+whole story and these endpoints answer `404`. The `./bapepper` client wraps them, configured by
+`BAPEPPER_HOST` (default `127.0.0.1`), `BAPEPPER_PORT` (default `8766`) and `BAPEPPER_TOKEN`
+(required).
+
+| Method | Path | Body | Meaning |
+|---|---|---|---|
+| `GET` | `/profiles` | none | `{"profiles": [...names...], "loaded": bool}` — `loaded` means the wrapper-owned Basalt process is running, even while a model is still starting |
+| `POST` | `/load` | `{"profile": "<exact name>"}` | Load a profile; waits for the model up to ~150 s |
+| `POST` | `/unload` | `{}` | Park Basalt, then stop the server the wrapper started |
+
+All three require `Authorization: Bearer <BAPEPPER_TOKEN>`. `GET /profiles` carries no body;
+both `POST`s must send `Content-Type: application/json` with a JSON body of 1–4096 bytes.
+Success replies are `{"message": ...}`; failures are `{"error": ...}`.
+
+Semantics:
+
+- **Startup uses the base config.** With controls enabled, the wrapper starts Basalt at startup
+  from the unmodified `basalt_config.json`. A profile never edits that file.
+- **Overrides merge into the single model only.** Every profile must set `max-context` (a
+  positive integer); `model`, `alias`, `gpu` and `kv` are optional. The wrapper merges the
+  profile over the base model and serves a generated `basalt_config.bapepper.json`; the `server`
+  section and all other base settings are preserved. Overriding `model` also requires an
+  `alias`, e.g. `{"model": "other-model.basalt", "alias": "other", "max-context": 32768}`. The
+  `profiles.example.json` sizes assume the Qwen4 model in the base config.
+- **Profiles are read once at startup** — editing `profiles.json` needs a wrapper restart.
+- **Unload is two steps:** first Basalt's own `/pause` with `{"unload": true}`; only once Basalt
+  confirms `unloaded` (or `not loaded`) does the wrapper stop the process tree **it** started (on
+  Windows, `taskkill /T /F` on its own child). Before starting, the wrapper checks Basalt's port
+  and refuses to run if something already listens there — it never adopts a foreign server. If
+  anything is active, queued, or still loading, unload answers `409` — let work drain and retry.
+- **No inference while unloaded**; `load` starts a **new** Basalt process. Unloading releases the
+  engine's GPU resources, but no amount of VRAM is guaranteed.
+- **While the model is intentionally unloaded, `GET /metrics` still answers `200`** with a
+  synthetic snapshot — `state: "unloaded"`, rates `0.0`, empty `recent` — without querying
+  Basalt.
+- **One control operation at a time** — concurrent calls get `409`.
+
+### Control errors
+
+| Status | When |
+|---|---|
+| `400` | Invalid command body, or unknown profile. |
+| `401` | Missing or invalid bearer token. |
+| `404` | Controls disabled — no `BAPEPPER_TOKEN` at wrapper startup. |
+| `409` | Basalt busy (unload), already running (load), unload not confirmed, Basalt's port already in use, or another operation in progress. |
+| `422` | The profile's model file is not on the server. |
+| `503` | Server stopping, Basalt refused the operation, stopped before loading, or an upstream failure. |
+| `504` | Load not confirmed within ~150 s — check Basalt logs; unload before retrying. |
+
 ## Privacy and firewall
 
 - **Whitelisted fields only.** The wrapper forwards the numeric/count fields above and nothing
   else: never prompts, replies, raw logs, queue contents, or model paths. Token counts are not
   content.
-- **No authentication, read-only.** Anyone who can reach the port can read the snapshot. By
-  default it binds **all IPv4 interfaces**, i.e. it is reachable from the LAN. If you do not need
-  LAN access, start it with `--host 127.0.0.1`.
+- **`GET /metrics`: no authentication, read-only.** Anyone who can reach the port can read the
+  snapshot — the lifecycle token never guards `/metrics`. By default it binds **all IPv4
+  interfaces**, i.e. it is reachable from the LAN. If you do not need LAN access, start it with
+  `--host 127.0.0.1`. The control endpoints do require the token, and plain HTTP means the token
+  is only safe on a trusted LAN or through an SSH tunnel.
 - **Firewall (Windows):** inbound TCP to the chosen port (default `8766`) needs an allow rule —
   add one scoped to the private network where possible, or bind loopback as above.
-- **Only this port needs exposing.** The wrapper reads Basalt's own API on loopback. Whether
-  Basalt's inference port is reachable from the network is decided by `server.host` in
-  `basalt_config.json`, not by this wrapper.
+- **The wrapper does not secure Basalt's native port.** It reads Basalt's own API on loopback,
+  but whether Basalt's inference port is reachable from the network is decided by
+  `server.host`/`server.port` in `basalt_config.json`. If you serve inference over the LAN,
+  protect that port separately (firewall scope, VPN, its own auth) — the wrapper cannot do it.
 - **Quiet by design.** Dashboard polls are deliberately kept out of Basalt's console (no request
   logging), so polls add no lines to the server output.

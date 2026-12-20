@@ -2,10 +2,13 @@
 
 **Basalt is the salt. bapepper is the pepper.**
 
-A single-script wrapper around the [Basalt](https://github.com/jesdga95/basalt) inference engine
-for Windows: `run_basalt.py` launches Basalt and adds one read-only endpoint — `GET /metrics`, a
-JSON snapshot of live server state (tokens/s, queue, slots, recent requests). Python **standard
-library only**: no packages to install, nothing to build for the wrapper itself.
+A wrapper around the [Basalt](https://github.com/jesdga95/basalt) inference engine for Windows —
+`run_basalt.py` plus `controls.py` — that launches Basalt and, by default, adds one read-only
+endpoint: `GET /metrics`, a JSON snapshot of live server state (tokens/s, queue, slots, recent
+requests).
+An opt-in mode (set `BAPEPPER_TOKEN`) adds token-protected load/unload controls — see
+[Lifecycle mode](#lifecycle-mode-opt-in). Python **standard library only**: no packages to
+install, nothing to build for the wrapper itself.
 
 ## Setup
 
@@ -48,15 +51,67 @@ curl http://127.0.0.1:8766/metrics
 ```
 
 `200` + JSON while Basalt answers (even when `idle`), `503`
-`{"state":"unavailable","tok_s":null,"recent":[]}` while it is down or slow; any other path is
-`404`. PowerShell alternative: `Invoke-RestMethod http://127.0.0.1:8766/metrics`.
+`{"state":"unavailable","tok_s":null,"recent":[]}` while it is down or slow; in default mode any
+other path is `404`. PowerShell alternative: `Invoke-RestMethod http://127.0.0.1:8766/metrics`.
 
-## ⚠️ No authentication — default binds all IPv4
+## Lifecycle mode (opt-in)
 
-The endpoint is read-only and whitelisted — counters only, never prompts, replies, raw logs or
-file paths — but it has **no authentication**, and the default host is `0.0.0.0`: anyone who can
-reach the port on your LAN can read the snapshot. Inbound TCP to 8766 also needs a Windows
-firewall allow rule. For a local-only dashboard:
+Nothing changes unless `BAPEPPER_TOKEN` is set in the wrapper's environment at startup. With it,
+the wrapper also serves token-protected `GET /profiles`, `POST /load` and `POST /unload`
+(endpoints, errors and semantics: [METRICS.md](../METRICS.md#lifecycle-controls-opt-in)).
+
+Safe setup:
+
+1. **Profiles — Windows, once:** `copy profiles.example.json profiles.json`. The example sizes
+   assume the Qwen4 model in your `basalt_config.json`; edit your (git-ignored) `profiles.json`
+   from there. It is read **once at wrapper startup** — restart to pick up edits.
+2. **Token — generate it:** `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+3. **Set the same secret as `BAPEPPER_TOKEN`** — at least 24 printable ASCII characters — on the
+   Windows server *and* on the Mac client, as a per-session environment variable:
+
+   ```powershell
+   $env:BAPEPPER_TOKEN = 'replace-with-the-generated-secret'   # Windows PowerShell
+   ```
+
+   ```sh
+   export BAPEPPER_TOKEN='replace-with-the-generated-secret'   # macOS/Linux
+   ```
+
+   Substitute the value from step 2 for `replace-with-the-generated-secret` — never use the
+   placeholder itself as the secret, and never write the real secret into a file, commit or
+   shared message.
+4. **Restart the wrapper** (`python run_basalt.py`) so it picks up the token and profiles. At
+   startup Basalt still loads from the unmodified base config.
+5. **From the Mac**, use the `./bapepper` client (an executable Python 3 script, stdlib only;
+   prefix with `python3` if the executable bit is not set):
+
+   ```sh
+   export BAPEPPER_HOST=basalt-host   # optional, default 127.0.0.1
+   export BAPEPPER_PORT=8766          # optional, default 8766
+   export BAPEPPER_TOKEN='replace-with-the-generated-secret'
+   ./bapepper unload   # pause Basalt, stop the server, free the box
+   ./bapepper load     # numbered profile menu; q quits without loading
+   ```
+
+Rules of the road:
+
+- **Plain HTTP.** The bearer token travels unencrypted: use this only on a **trusted LAN**, or
+  tunnel it (`ssh -L 8766:127.0.0.1:8766 basalt-host`) and point `BAPEPPER_HOST=127.0.0.1` at
+  the tunnel.
+- **`GET /metrics` never has auth** — the firewall/loopback advice below still applies to it.
+- **Only the wrapper's port is protected.** Basalt's own native API port (`server.host`/
+  `server.port` in `basalt_config.json`) is **not secured by the wrapper** — if you serve
+  inference over the LAN, protect that port separately (firewall scope, VPN, its own auth);
+  the wrapper cannot do it for you.
+- **Unloaded means idle:** no inference runs while unloaded, and `load` starts a **new** Basalt
+  process. Unloading releases the engine's GPU resources, but no amount of VRAM is guaranteed.
+
+## ⚠️ No authentication on `/metrics` — default binds all IPv4
+
+`GET /metrics` is read-only and whitelisted — counters only, never prompts, replies, raw logs or
+file paths — but it has **no authentication** (even in lifecycle mode), and the default host is
+`0.0.0.0`: anyone who can reach the port on your LAN can read the snapshot. Inbound TCP to 8766
+also needs a Windows firewall allow rule. For a local-only dashboard:
 
 ```sh
 python run_basalt.py --host 127.0.0.1

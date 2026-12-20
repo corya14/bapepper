@@ -1,0 +1,6 @@
+{
+  "Qwen4 35B 64k": {"max-context": 65536},
+  "Qwen4 35B 104k": {"max-context": 106496},
+  "Qwen4 35B 132k": {"max-context": 135168},
+  "Qwen4 35B 256k": {"max-context": 262144}
+}

@@ -1,5 +1,7 @@
 # Basalt is a separate checkout, including its builds, config and conversations.
 /basalt/
+/models/*
+!/models/.gitkeep
 
 # Local model card, weights and runtime files.
 /README.md

@@ -19,18 +19,20 @@ git clone https://github.com/jesdga95/basalt.git basalt
 ```
 
 `basalt/` must sit next to `run_basalt.py`, named exactly `basalt`. It is a **separate clone, not
-a submodule**, and already git-ignored along with `*.basalt` model packs — update it with
-`git -C basalt pull`.
+a submodule** — update it with `git -C basalt pull`. Model packs (`.basalt`) are never committed:
+drop them into the outer `models/` folder, which is tracked via `.gitkeep` but whose contents are
+git-ignored.
 
 ## Prerequisites (upstream Basalt)
 
 - **A built engine — Windows `basalt/bin/basalt.exe`.** Build upstream Basalt yourself (Blackwell
   box, CUDA toolkit); the [upstream build docs](https://github.com/jesdga95/basalt/blob/HEAD/docs/building.md)
   cover toolchain, presets and run-time DLL requirements.
-- **A compatible model and config of your own — not included here.**
-  `basalt/basalt_config.json` needs a `server.port`; the wrapper reads Basalt's API port from it
-  and polls Basalt's own loopback, unauthenticated JSON `/metrics`
-  (`http://127.0.0.1:<server.port>/metrics`) on demand.
+- **A compatible model and config of your own — not included here.** `basalt/basalt_config.json`
+  (still used for startup) needs a `server.port`, and its `models` entry points at the pack you
+  dropped into `models/` — `../models/<filename>`, relative to the config in `basalt/`. The
+  wrapper reads Basalt's API port from it and polls Basalt's own loopback, unauthenticated JSON
+  `/metrics` (`http://127.0.0.1:<server.port>/metrics`) on demand.
 - **Python 3.10+** on `PATH` — standard library only, nothing to `pip install`.
 
 ## Run
@@ -62,9 +64,35 @@ the wrapper also serves token-protected `GET /profiles`, `POST /load` and `POST 
 
 Safe setup:
 
-1. **Profiles — Windows, once:** `copy profiles.example.json profiles.json`. The example sizes
-   assume the Qwen4 model in your `basalt_config.json`; edit your (git-ignored) `profiles.json`
-   from there. It is read **once at wrapper startup** — restart to pick up edits.
+1. **Profiles — Windows, once:** `copy profiles.example.json profiles.json` — for fresh installs
+   only; the old flat format is **not accepted** and nothing migrates. Edit your (git-ignored)
+   `profiles.json`: a list of self-contained model entries, each naming a pack in `models/`, with
+   optional `defaults` that its named profiles override:
+
+   ```json
+   [
+     {
+       "model": "Qwen4-35B-A3B-NVFP4.basalt",
+       "alias": "qwen4-35b-a3b-nvfp4",
+       "defaults": {"gpu": 0, "kv": "int8"},
+       "profiles": [
+         {"alias": "64k", "max-context": 65536},
+         {"alias": "64k fp16", "max-context": 65536, "kv": "fp16"}
+       ]
+     }
+   ]
+   ```
+
+   `alias` is the unique inference model alias clients use in the API; every profile must end up
+   with a positive `max-context` (its own or from `defaults`). It is read **once at wrapper
+   startup** — restart to pick up edits.
+
+   **Coming from a flat `profiles.json`? Migrate by hand:** back that file up first, then drop
+   the packs into `models/` and adjust the startup model path in `basalt_config.json` to
+   `../models/<filename>`. Rebuild the file by hand: one model entry per pack, your old
+   per-profile overrides grouped under it, and the old profile labels reused as profile aliases.
+   Keep a `"gpu": 1` override (like the example's `104k GPU 1`) only if a second GPU is actually
+   available. Restart the wrapper when done.
 2. **Token — generate it:** `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 3. **Set the same secret as `BAPEPPER_TOKEN`** — at least 24 printable ASCII characters — on the
    Windows server *and* on the Mac client, as a per-session environment variable:
@@ -90,7 +118,7 @@ Safe setup:
    export BAPEPPER_PORT=8766          # optional, default 8766
    export BAPEPPER_TOKEN='replace-with-the-generated-secret'
    ./bapepper unload   # pause Basalt, stop the server, free the box
-   ./bapepper load     # numbered profile menu; q quits without loading
+   ./bapepper load     # menu of "<alias> / <profile>" names; q quits without loading
    ```
 
 Rules of the road:

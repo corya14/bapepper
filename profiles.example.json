@@ -1,6 +1,15 @@
-{
-  "Qwen4 35B 64k": {"max-context": 65536},
-  "Qwen4 35B 104k": {"max-context": 106496},
-  "Qwen4 35B 132k": {"max-context": 135168},
-  "Qwen4 35B 256k": {"max-context": 262144}
-}
+[
+  {
+    "model": "Qwen4-35B-A3B-NVFP4.basalt",
+    "alias": "qwen4-35b-a3b-nvfp4",
+    "defaults": {"gpu": 0, "kv": "int8", "max-context": 106496},
+    "profiles": [
+      {"alias": "64k", "max-context": 65536},
+      {"alias": "104k"},
+      {"alias": "132k", "max-context": 135168},
+      {"alias": "256k", "max-context": 262144},
+      {"alias": "64k fp16", "max-context": 65536, "kv": "fp16"},
+      {"alias": "104k GPU 1", "gpu": 1}
+    ]
+  }
+]

@@ -21,12 +21,16 @@ class ControlsTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name) / "basalt"
+        self.root.mkdir()
+        self.models = self.root.parent / "models"
+        self.models.mkdir()
         self.config = self.root / "basalt_config.json"
         self.base = {"version": 2, "server": {"host": "127.0.0.1", "port": 1235},
-                     "models": [{"alias": "original", "model": "model.basalt", "max-context": 106496}]}
+                     "models": [{"alias": "original", "model": "model.basalt", "max-context": 106496, "gpu": 7}]}
         self.config.write_text(json.dumps(self.base))
         (self.root / "model.basalt").touch()
+        (self.models / "Qwen4-35B-A3B-NVFP4.basalt").touch()
         profiles = read_profiles(HERE / "profiles.example.json")
         self.control = Controller(self.config, self.base, profiles)
         self.server = MetricsServer(("127.0.0.1", 0), 1235, self.control, TOKEN)
@@ -72,8 +76,8 @@ class ControlsTest(unittest.TestCase):
         status, menu = self.request("/profiles")
         self.assertEqual(status, 200)
         self.assertFalse(menu["loaded"])
-        self.assertEqual(len(menu["profiles"]), 4)
-        self.assertNotIn("model.basalt", str(menu))
+        self.assertEqual(menu["profiles"][2], "qwen4-35b-a3b-nvfp4 / 132k")
+        self.assertNotIn(".basalt", str(menu))
         self.assertEqual(self.client("load", "q\n").returncode, 0)
         # Replace the launch boundary, not the client process.
         real_start = self.control.start
@@ -90,8 +94,9 @@ class ControlsTest(unittest.TestCase):
         self.assertIn("132k", result.stdout)
         runtime = json.loads((self.root / "basalt_config.bapepper.json").read_text())
         self.assertEqual(runtime["server"], self.base["server"])
-        self.assertEqual(runtime["models"][0]["max-context"], 135168)
-        self.assertEqual(runtime["models"][0]["alias"], "original")
+        self.assertEqual(runtime["models"], [{"model": "../models/Qwen4-35B-A3B-NVFP4.basalt",
+                                             "alias": "qwen4-35b-a3b-nvfp4", "max-context": 135168,
+                                             "gpu": 0, "kv": "int8"}])
         self.assertEqual(json.loads(self.config.read_text()), self.base)
         self.assertNotEqual(self.client("load").returncode, 0)
         self.assertEqual(self.request("/load", {"profile": menu["profiles"][0]})[0], 409)
@@ -137,21 +142,53 @@ class ControlsTest(unittest.TestCase):
             self.assertEqual(calls, ["/metrics", "/pause", "/wake", "/wake"])
             kill.assert_not_called()
 
+    def catalog(self, models):
+        path = self.root.parent / "profiles.json"
+        path.write_text(json.dumps(models))
+        return read_profiles(path)
+
+    def test_defaults_and_overrides(self):
+        catalog = self.control.profiles
+        prefix = "qwen4-35b-a3b-nvfp4 / "
+        self.assertEqual(catalog[prefix + "104k"]["max-context"], 106496)
+        self.assertEqual(catalog[prefix + "64k fp16"]["kv"], "fp16")
+        self.assertEqual(catalog[prefix + "104k GPU 1"]["gpu"], 1)
+        self.assertEqual(catalog[prefix + "64k"]["gpu"], 0)
+        self.assertEqual(catalog[prefix + "64k"]["kv"], "int8")
+
+    def test_invalid_catalogs(self):
+        profile = {"alias": "small", "max-context": 8192}
+        model = {"model": "weights.basalt", "alias": "example", "profiles": [profile]}
+        invalid = [
+            [], [model, model], [{**model, "profiles": []}], [{**model, "profiles": [profile, profile]}],
+            [{**model, "defaults": {"server": {"port": 9999}}}], [{**model, "server": {}}],
+            [{**model, "profiles": [{"alias": "missing context"}]}],
+            [{**model, "profiles": [{**profile, "model": "other.basalt"}]}],
+            [{**model, "profiles": [{**profile, "max-context": True}]}],
+            [{**model, "profiles": [{**profile, "server": {}}]}],
+        ]
+        for path in ("../file.basalt", r"..\file.basalt", "C:file.basalt", "/file.basalt", "config.json"):
+            invalid.append([{**model, "model": path}])
+        for bad in invalid:
+            with self.subTest(catalog=bad), self.assertRaises(ValueError):
+                self.catalog(bad)
+
     def test_alternate_model_and_failure_recovery(self):
-        other = {"model": "other.basalt", "alias": "other", "max-context": 8192}
-        self.control.profiles = {"Other": other}
-        data = {"profile": "Other"}
+        other = {"model": "other.basalt", "alias": "other", "profiles": [{"alias": "8k", "max-context": 8192}]}
+        self.control.profiles = self.catalog([{**other, "model": "first.basalt", "alias": "first"}, other])
+        self.assertEqual(list(self.control.profiles), ["first / 8k", "other / 8k"])
+        data = {"profile": "other / 8k"}
         with patch("controls.port_in_use", return_value=False), patch("controls.subprocess.Popen") as spawn:
             with self.assertRaisesRegex(ControlError, "Model file not found"):
                 self.control.command("/load", data)
             spawn.assert_not_called()
-            (self.root / "other.basalt").touch()
+            (self.models / "other.basalt").touch()
             spawn.return_value.poll.return_value = 2
             with self.assertRaisesRegex(ControlError, "stopped before loading"):
                 self.control.command("/load", data)
             self.assertFalse(self.control.command("/profiles", None)["loaded"])
         runtime = json.loads((self.root / "basalt_config.bapepper.json").read_text())
-        self.assertEqual(runtime["models"], [other])
+        self.assertEqual(runtime["models"], [{"model": "../models/other.basalt", "alias": "other", "max-context": 8192}])
         self.assertEqual(runtime["server"], self.base["server"])
 
 

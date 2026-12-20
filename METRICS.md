@@ -153,15 +153,16 @@ it clears on the next successful upstream read.
 
 Set `BAPEPPER_TOKEN` in the wrapper's environment before starting it — at least 24 printable
 ASCII characters, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The
-wrapper then also requires `profiles.json` in the repository root (next to `run_basalt.py`) and
-a base config with exactly one entry in `models`. Without the variable, everything above is the
-whole story and these endpoints answer `404`. The `./bapepper` client wraps them, configured by
+wrapper then also requires `profiles.json` in the repository root (next to `run_basalt.py`) — the
+nested model/profile list described below, which may list many models — and a base config with
+exactly one startup model in `models`. Without the variable, everything above is the whole story
+and these endpoints answer `404`. The `./bapepper` client wraps them, configured by
 `BAPEPPER_HOST` (default `127.0.0.1`), `BAPEPPER_PORT` (default `8766`) and `BAPEPPER_TOKEN`
 (required).
 
 | Method | Path | Body | Meaning |
 |---|---|---|---|
-| `GET` | `/profiles` | none | `{"profiles": [...names...], "loaded": bool}` — `loaded` means the wrapper-owned Basalt process is running, even while a model is still starting |
+| `GET` | `/profiles` | none | `{"profiles": [...names...], "loaded": bool}` — names are `"<model alias> / <profile alias>"`, e.g. `qwen4-35b-a3b-nvfp4 / 64k`; `loaded` means the wrapper-owned Basalt process is running, even while a model is still starting |
 | `POST` | `/load` | `{"profile": "<exact name>"}` | Load a profile; waits for the model up to ~150 s |
 | `POST` | `/unload` | `{}` | Park Basalt, then stop the server the wrapper started |
 
@@ -173,12 +174,40 @@ Semantics:
 
 - **Startup uses the base config.** With controls enabled, the wrapper starts Basalt at startup
   from the unmodified `basalt_config.json`. A profile never edits that file.
-- **Overrides merge into the single model only.** Every profile must set `max-context` (a
-  positive integer); `model`, `alias`, `gpu` and `kv` are optional. The wrapper merges the
-  profile over the base model and serves a generated `basalt_config.bapepper.json`; the `server`
-  section and all other base settings are preserved. Overriding `model` also requires an
-  `alias`, e.g. `{"model": "other-model.basalt", "alias": "other", "max-context": 32768}`. The
-  `profiles.example.json` sizes assume the Qwen4 model in the base config.
+- **`profiles.json` is a non-empty JSON array of self-contained model entries** — nothing is
+  inherited from the startup model. Each entry has:
+
+  - `model` — a bare `.basalt` filename in the outer `models/` folder. Drop the pack there (the
+    folder is tracked via `.gitkeep`, its contents are git-ignored); Basalt resolves paths
+    relative to its config in `basalt/`, so the wrapper references it as `../models/<filename>`.
+  - `alias` — the unique inference model alias, the name clients use in the API's `model` field.
+  - `defaults` — optional entry-wide `gpu`, `kv` and `max-context`.
+  - `profiles` — named overrides (`alias`, plus any of `gpu`, `kv`, `max-context`), merged over
+    `defaults`. Every profile must end up with a positive `max-context` — its own or from
+    `defaults`.
+
+  ```json
+  [
+    {
+      "model": "Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4-35b-a3b-nvfp4",
+      "defaults": {"gpu": 0, "kv": "int8"},
+      "profiles": [
+        {"alias": "64k", "max-context": 65536},
+        {"alias": "64k fp16", "max-context": 65536, "kv": "fp16"}
+      ]
+    }
+  ]
+  ```
+
+  On load the wrapper merges the chosen profile over the entry's `defaults` and serves a generated
+  `basalt_config.bapepper.json` containing that single model; the base config's `server` section
+  and all other non-model settings are preserved, and the original file is never edited. The old
+  flat `profiles.json` format is **not accepted** — there is no migration; copy
+  `profiles.example.json` only for fresh installs.
+- **Profile names are `"<model alias> / <profile alias>"`** — e.g. `qwen4-35b-a3b-nvfp4 / 64k`.
+  That exact string is what `GET /profiles` lists, what the `./bapepper load` menu shows, and
+  what `POST /load` expects; the profile alias alone (`64k`) is only ever part of that menu name.
 - **Profiles are read once at startup** — editing `profiles.json` needs a wrapper restart.
 - **Unload is two steps:** first Basalt's own `/pause` with `{"unload": true}`; only once Basalt
   confirms `unloaded` (or `not loaded`) does the wrapper stop the process tree **it** started (on
@@ -200,7 +229,7 @@ Semantics:
 | `401` | Missing or invalid bearer token. |
 | `404` | Controls disabled — no `BAPEPPER_TOKEN` at wrapper startup. |
 | `409` | Basalt busy (unload), already running (load), unload not confirmed, Basalt's port already in use, or another operation in progress. |
-| `422` | The profile's model file is not on the server. |
+| `422` | The profile's model file is not in `models/` on the server. |
 | `503` | Server stopping, Basalt refused the operation, stopped before loading, or an upstream failure. |
 | `504` | Load not confirmed within ~150 s — check Basalt logs; unload before retrying. |
 

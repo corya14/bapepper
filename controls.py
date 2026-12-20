@@ -16,26 +16,63 @@ class ControlError(Exception):
         self.status = status
 
 
+def checked_alias(value, where):
+    if (not isinstance(value, str) or not value or not value.isprintable()
+            or value != value.strip() or len(value) > 100 or " / " in value):
+        raise ValueError(f"{where}: expected a printable alias without ' / '")
+    return value
+
+
+def check_settings(fields, where):
+    if not isinstance(fields, dict) or fields.keys() - {"gpu", "kv", "max-context"}:
+        raise ValueError(f"{where}: only gpu, kv and max-context are allowed")
+    if "max-context" in fields and (type(fields["max-context"]) is not int or fields["max-context"] <= 0):
+        raise ValueError(f"{where}: max-context must be a positive integer")
+    if "kv" in fields and (not isinstance(fields["kv"], str) or not fields["kv"].strip()):
+        raise ValueError(f"{where}: invalid kv")
+    if "gpu" in fields:
+        gpu = fields["gpu"]
+        if not ((type(gpu) is int and gpu >= 0) or (isinstance(gpu, str) and gpu.strip())):
+            raise ValueError(f"{where}: invalid gpu")
+
+
 def read_profiles(path):
-    profiles = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(profiles, dict) or not profiles:
-        raise ValueError("Expected a nonempty object in profiles.json")
-    for name, fields in profiles.items():
-        if not name.strip() or not name.isprintable() or len(name) > 100:
-            raise ValueError("Invalid profile name")
-        if not isinstance(fields, dict) or fields.keys() - {"model", "alias", "max-context", "gpu", "kv"}:
-            raise ValueError(f"{name}: only model, alias, max-context, gpu and kv are allowed")
-        size = fields.get("max-context")
-        if type(size) is not int or size <= 0:
-            raise ValueError(f"{name}: max-context must be a positive integer")
-        for key in ("model", "alias", "kv"):
-            if key in fields and (not isinstance(fields[key], str) or not fields[key].strip()):
-                raise ValueError(f"{name}: invalid {key}")
-        if "model" in fields and "alias" not in fields:
-            raise ValueError(f"{name}: specify an alias for the new model")
-        if "gpu" in fields and type(fields["gpu"]) not in (str, int):
-            raise ValueError(f"{name}: invalid gpu")
-    return profiles
+    """Flatten the local catalog into the existing name-only client protocol."""
+    models = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(models, list) or not models:
+        raise ValueError("Expected a nonempty array of models. See profiles.example.json.")
+    catalog = {}
+    aliases = set()
+    for i, entry in enumerate(models):
+        if not isinstance(entry, dict) or entry.keys() - {"model", "alias", "defaults", "profiles"}:
+            raise ValueError(f"Invalid model entry at index {i}")
+        alias = checked_alias(entry.get("alias"), f"model {i}")
+        if alias in aliases:
+            raise ValueError(f"Duplicate model alias: {alias}")
+        aliases.add(alias)
+        filename = entry.get("model")
+        if (not isinstance(filename, str) or not filename.isprintable()
+                or not filename.lower().endswith(".basalt") or filename.lower() == ".basalt"
+                or any(c in filename for c in '/\\:*?"<>|')):
+            raise ValueError(f"{alias}: expected a .basalt filename inside models/, not a path")
+        defaults = entry.get("defaults", {})
+        check_settings(defaults, f"{alias} defaults")
+        profiles = entry.get("profiles")
+        if not isinstance(profiles, list) or not profiles:
+            raise ValueError(f"{alias}: expected a nonempty profiles array")
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                raise ValueError(f"{alias}: expected a profile object")
+            name = f"{alias} / {checked_alias(profile.get('alias'), alias)}"
+            if name in catalog:
+                raise ValueError(f"Duplicate profile: {name}")
+            overrides = {k: v for k, v in profile.items() if k != "alias"}
+            check_settings(overrides, name)
+            settings = {**defaults, **overrides}
+            if "max-context" not in settings:
+                raise ValueError(f"{name}: max-context required in defaults or profile")
+            catalog[name] = {"model": f"../models/{filename}", "alias": alias, **settings}
+    return catalog
 
 
 def port_in_use(port):
@@ -85,8 +122,9 @@ class Controller:
             raise ControlError(409, "Basalt port already in use. Stop the other server first.")
         config = self.config
         if profile is not None:
-            model = {**self.base["models"][0], **self.profiles[profile]}
-            if not (root / model["model"]).is_file():
+            model = self.profiles[profile]
+            weights = (root / model["model"]).resolve()
+            if weights.parent != (root.parent / "models").resolve() or not weights.is_file():
                 raise ControlError(422, "Model file not found on the server.")
             # Basalt resolves paths relative to the config. Never edit the original.
             config = root / "basalt_config.bapepper.json"

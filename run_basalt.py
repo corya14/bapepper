@@ -11,7 +11,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from controls import Controller, ControlError, read_profiles
+from controls import Controller, ControlError, basalt_command, read_profiles
 
 
 ROOT = Path(__file__).resolve().parent / "basalt"
@@ -166,7 +166,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             # Inherit the console directly, including its Ctrl+C handling.
-            command = [ROOT / "bin" / "basalt.exe", "serve", "--config", CONFIG.name]
+            command = basalt_command(CONFIG, base)
             with subprocess.Popen(command, cwd=ROOT, stderr=subprocess.STDOUT) as child:
                 try:
                     return child.wait()

@@ -1,8 +1,10 @@
 # Basalt Metrics API — `run_basalt.py`
 
 A small wrapper around the Basalt inference server. It launches Basalt (`basalt serve
---config basalt_config.json`) and by default exposes one endpoint, `GET /metrics`, that answers
-with a JSON snapshot of live server state and the most recent finished requests — nothing else.
+--config basalt_config.json`, appending `--vision dynamic` unless the config itself sets
+`vision` — [below](#lifecycle-controls-opt-in)) and by default exposes one endpoint,
+`GET /metrics`, that answers with a JSON snapshot of live server state and the most recent
+finished requests — nothing else.
 Intended for dashboards and monitoring; the metrics snapshot never mutates server state and
 never carries prompts, replies, logs, or file paths. With an opt-in token it also exposes
 token-protected load/unload controls ([below](#lifecycle-controls-opt-in)).
@@ -184,10 +186,10 @@ Semantics:
     folder is tracked via `.gitkeep`, its contents are git-ignored); Basalt resolves paths
     relative to its config in `basalt/`, so the wrapper references it as `../models/<filename>`.
   - `alias` — the unique inference model alias, the name clients use in the API's `model` field.
-  - `defaults` — optional entry-wide `gpu`, `kv` and `max-context`.
-  - `profiles` — named overrides (`alias`, plus any of `gpu`, `kv`, `max-context`), merged over
-    `defaults`. Every profile must end up with a positive `max-context` — its own or from
-    `defaults`.
+  - `defaults` — optional entry-wide `gpu`, `kv`, `max-context` and `vision`.
+  - `profiles` — named overrides (`alias`, plus any of `gpu`, `kv`, `max-context`, `vision`),
+    merged over `defaults`. Every profile must end up with a positive `max-context` — its own
+    or from `defaults`.
 
   ```json
   [
@@ -208,6 +210,17 @@ Semantics:
   and all other non-model settings are preserved, and the original file is never edited. The old
   flat `profiles.json` format is **not accepted** — there is no migration; copy
   `profiles.example.json` only for fresh installs.
+- **`vision` picks the image-encoder mode** — `dynamic`, `off`, `cpu`, or a nonnegative GPU
+  index (integer or digit string, e.g. `"vision": 0`). Each profile resolves it from its own
+  `vision`, else the entry `defaults`, else `dynamic`. A load always passes the effective mode
+  as `--vision MODE` on Basalt's serve CLI — not as a field in the generated model entry — so
+  the base config's `vision` never affects a profile load.
+  At startup (with or without controls) the wrapper appends `--vision dynamic` unless
+  `basalt_config.json` explicitly sets `vision` in `engine` or any `models` entry — then
+  startup leaves vision entirely to the config. The field is optional; existing catalogs need
+  no change. Upstream caveat: `dynamic` runs an in-engine GPU image encoder, so packs without
+  an image encoder/projector can fail to start under it — use `off` for text-only packs, and
+  note not every mode is supported by every pack.
 - **Profile names are `"<model alias> / <profile alias>"`** — e.g. `qwen4-35b-a3b-nvfp4 / 64k`.
   That exact string is what `GET /profiles` lists, what the `./bapepper load` menu shows, and
   what `POST /load` expects; the profile alias alone (`64k`) is only ever part of that menu name.

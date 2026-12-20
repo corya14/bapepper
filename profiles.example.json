@@ -2,7 +2,7 @@
   {
     "model": "Qwen4-35B-A3B-NVFP4.basalt",
     "alias": "qwen4-35b-a3b-nvfp4",
-    "defaults": {"gpu": 0, "kv": "int8", "max-context": 106496},
+    "defaults": {"gpu": 0, "kv": "int8", "max-context": 106496, "vision": "dynamic"},
     "profiles": [
       {"alias": "64k", "max-context": 65536},
       {"alias": "104k"},

@@ -43,7 +43,9 @@ From the outer repo root (where `run_basalt.py` lives), **not** from inside `bas
 python run_basalt.py
 ```
 
-Basalt runs in the same console's foreground; `Ctrl+C` stops both. The snapshot is served on port
+Basalt runs in the same console's foreground; `Ctrl+C` stops both. The wrapper starts it with
+`--vision dynamic` unless `basalt/basalt_config.json` explicitly sets `vision` in `engine` or a
+`models` entry — then vision is left entirely to the config. The snapshot is served on port
 **8766** (`--port` to change; the wrapper refuses Basalt's own port and `8765`).
 
 ## Test
@@ -89,8 +91,15 @@ Safe setup:
    ```
 
    `alias` is the unique inference model alias clients use in the API; every profile must end up
-   with a positive `max-context` (its own or from `defaults`). It is read **once at wrapper
-   startup** — restart to pick up edits.
+   with a positive `max-context` (its own or from `defaults`). Each entry's `defaults` and each
+   profile may also set an optional `vision` — `dynamic`, `off`, `cpu`, or a nonnegative GPU
+   index (`"vision": 0`); a profile inherits the model default, falling back to `dynamic` if
+   neither sets it, and every load applies the effective mode on Basalt's CLI, independent of the
+   startup config. Packs without an image encoder/projector can fail to start under `dynamic` —
+   use `"vision": "off"` for text-only packs (details:
+   [METRICS.md](../METRICS.md#lifecycle-controls-opt-in)). `profiles.json` is read **once at
+   wrapper startup** — restart to pick up edits; existing catalogs need no change for the
+   optional `vision` field.
 
    **Coming from a flat `profiles.json`? Migrate by hand:** back that file up first, then drop
    the packs into `models/` and adjust the startup model path in `basalt_config.json` to

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from controls import Controller, ControlError, read_profiles
-from run_basalt import MetricsServer
+from run_basalt import MetricsServer, main
 
 
 HERE = Path(__file__).resolve().parent
@@ -221,6 +221,45 @@ class ControlsTest(unittest.TestCase):
             result = self.client("list")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["Available profiles:", "  1. a / b"])
+
+    def test_startup_vision(self):
+        command = [self.root / "bin" / "basalt.exe", "serve", "--config", self.config.name]
+        with patch("controls.port_in_use", return_value=False), patch("controls.subprocess.Popen") as spawn:
+            self.control.start()
+            self.assertEqual(spawn.call_args.args[0], command + ["--vision", "dynamic"])
+            self.base["models"][0]["vision"] = "off"
+            self.control.start()
+            self.assertEqual(spawn.call_args.args[0], command)
+
+        with patch.dict(os.environ, {"BAPEPPER_TOKEN": ""}), patch.object(sys, "argv", ["run_basalt.py"]), \
+                patch("run_basalt.CONFIG", self.config), patch("run_basalt.ROOT", self.root), \
+                patch("run_basalt.MetricsServer"), patch("run_basalt.subprocess.Popen") as spawn:
+            main()
+            self.assertEqual(spawn.call_args.args[0], command + ["--vision", "dynamic"])
+            self.config.write_text(json.dumps({**self.base, "engine": {"vision": "cpu"},
+                                               "models": [{"model": "model.basalt"}]}))
+            main()
+            self.assertEqual(spawn.call_args.args[0], command)
+
+    def test_profile_vision_arguments(self):
+        self.base["models"][0]["vision"] = "off"
+        model = {"model": "other.basalt", "alias": "other", "defaults": {"max-context": 8192},
+                 "profiles": [{"alias": "small"}]}
+        (self.models / "other.basalt").touch()
+        for defaults, override, expected in [
+            ({}, {}, "dynamic"), ({"vision": "cpu"}, {}, "cpu"),
+            ({"vision": "dynamic"}, {"vision": "off"}, "off"),
+            ({}, {"vision": 0}, "0"), ({}, {"vision": "1"}, "1"),
+        ]:
+            with self.subTest(mode=expected), patch("controls.port_in_use", return_value=False), \
+                    patch("controls.subprocess.Popen") as spawn:
+                self.control.profiles = self.catalog([{**model, "defaults": {**model["defaults"], **defaults},
+                                                       "profiles": [{"alias": "small", **override}]}])
+                self.control.start("other / small")
+                self.assertEqual(spawn.call_args.args[0], [
+                    self.root / "bin" / "basalt.exe", "serve", "--config",
+                    "basalt_config.bapepper.json", "--vision", expected])
+                self.assertIn("vision", self.control.profiles["other / small"])
 
     def test_menu_and_load(self):
         status, menu = self.request("/profiles")
@@ -468,6 +507,9 @@ class ControlsTest(unittest.TestCase):
         ]
         for path in ("../file.basalt", r"..\file.basalt", "C:file.basalt", "/file.basalt", "config.json"):
             invalid.append([{**model, "model": path}])
+        for mode in (True, False, None, -1, 1.5, "", "auto", "--help", [], {}):
+            invalid.append([{**model, "defaults": {"vision": mode}}])
+            invalid.append([{**model, "profiles": [{**profile, "vision": mode}]}])
         for bad in invalid:
             with self.subTest(catalog=bad), self.assertRaises(ValueError):
                 self.catalog(bad)

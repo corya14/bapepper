@@ -10,6 +10,19 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 
+DEFAULT_VISION = "dynamic"
+
+
+def basalt_command(config, base, vision=None):
+    command = [config.parent / "bin" / "basalt.exe", "serve", "--config", config.name]
+    if vision is None:
+        # A startup CLI override would replace every model's explicit setting.
+        if "vision" in base.get("engine", {}) or any("vision" in m for m in base["models"]):
+            return command
+        vision = DEFAULT_VISION
+    return [*command, "--vision", str(vision)]
+
+
 class ControlError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -24,8 +37,12 @@ def checked_alias(value, where):
 
 
 def check_settings(fields, where):
-    if not isinstance(fields, dict) or fields.keys() - {"gpu", "kv", "max-context"}:
-        raise ValueError(f"{where}: only gpu, kv and max-context are allowed")
+    if not isinstance(fields, dict) or fields.keys() - {"gpu", "kv", "max-context", "vision"}:
+        raise ValueError(f"{where}: only gpu, kv, max-context and vision are allowed")
+    if "vision" in fields:
+        mode = str(fields["vision"])
+        if mode not in ("dynamic", "off", "cpu") and not (mode.isascii() and mode.isdigit()):
+            raise ValueError(f"{where}: vision must be dynamic, off, cpu or a nonnegative GPU index")
     if "max-context" in fields and (type(fields["max-context"]) is not int or fields["max-context"] <= 0):
         raise ValueError(f"{where}: max-context must be a positive integer")
     if "kv" in fields and (not isinstance(fields["kv"], str) or not fields["kv"].strip()):
@@ -68,7 +85,7 @@ def read_profiles(path):
                 raise ValueError(f"Duplicate profile: {name}")
             overrides = {k: v for k, v in profile.items() if k != "alias"}
             check_settings(overrides, name)
-            settings = {**defaults, **overrides}
+            settings = {"vision": DEFAULT_VISION, **defaults, **overrides}
             if "max-context" not in settings:
                 raise ValueError(f"{name}: max-context required in defaults or profile")
             catalog[name] = {"model": f"../models/{filename}", "alias": alias, **settings}
@@ -130,8 +147,10 @@ class Controller:
         if port_in_use(self.port):
             raise ControlError(409, "Basalt port already in use. Stop the other server first.")
         config = self.config
+        vision = None
         if profile is not None:
-            model = self.profiles[profile]
+            model = self.profiles[profile].copy()
+            vision = model.pop("vision")
             weights = (root / model["model"]).resolve()
             if weights.parent != (root.parent / "models").resolve() or not weights.is_file():
                 raise ControlError(422, "Model file not found on the server.")
@@ -143,7 +162,7 @@ class Controller:
         if self.closing.is_set():
             raise ControlError(503, "Server is stopping.")
         self.child = subprocess.Popen(
-            [root / "bin" / "basalt.exe", "serve", "--config", config.name],
+            basalt_command(config, self.base, vision),
             cwd=root, stderr=subprocess.STDOUT, env=env,
         )
         self.unloaded = False

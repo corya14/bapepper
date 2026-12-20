@@ -48,6 +48,34 @@ Basalt runs in the same console's foreground; `Ctrl+C` stops both. The wrapper s
 `models` entry — then vision is left entirely to the config. The snapshot is served on port
 **8766** (`--port` to change; the wrapper refuses Basalt's own port and `8765`).
 
+## AtomicChat operator setup
+
+From the **outer repo root**, convert the downloaded AtomicChat GGUF shards and F16
+projector with Basalt's venv (including its converter dependencies):
+
+```powershell
+.\basalt\.venv\Scripts\python.exe .\convert_atomicchat.py "$HOME\.lmstudio\models\AtomicChat\Qwen4-35B-A3B-Uncensored-GGUF"
+```
+
+`convert_atomicchat.py` losslessly expands the standalone Q4_1 per-layer embedding table
+to supported Q5_1 in a temporary copy; source files are unchanged. It converts with the
+projector and `--compat-bf16`, verifies the pack, then publishes
+`models/AtomicChat-Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.basalt` (git-ignored).
+It refuses to overwrite an existing pack; move that pack explicitly before reconverting.
+
+For lifecycle mode below, **append the AtomicChat entry from `profiles.example.json` to
+your existing `profiles.json`**, preserving other entries; do not replace your catalog.
+Restart the wrapper to read the change. The inference alias is
+`atomicchat-qwen4-35b-a3b-uncensored-iq4-xs`, with `vision: "dynamic"` and int8 KV.
+The `64k` (65536) and `104k` (106496) profiles have been smoke-tested for text;
+`132k` (135168) and `256k` (262144) are offered but **not load-tested**.
+Text smoke tests do not establish vision functionality.
+
+From the configured Mac client, `./bapepper list --json` confirms the offering; use
+`./bapepper unload` then `./bapepper load` to select the AtomicChat profile.
+A confirmed load refreshes the sibling `opencode-hybrid` client picker when configured
+(see below); refreshing the picker alone does **not** switch the server model.
+
 ## Test
 
 ```sh

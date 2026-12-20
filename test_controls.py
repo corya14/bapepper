@@ -149,6 +149,8 @@ class ControlsTest(unittest.TestCase):
         status, menu = self.request("/profiles")
         self.assertEqual(status, 200)
         self.assertEqual(menu["offering"], {"version": 1, "models": [{
+            "id": "atomicchat-qwen4-35b-a3b-uncensored-iq4-xs",
+            "contexts": [65536, 106496, 135168, 262144]}, {
             "id": "qwen4-35b-a3b-nvfp4",
             "contexts": [65536, 106496, 135168, 262144]}]})
         # Several models, grouped and sorted by id; profile defaults still count.
@@ -170,8 +172,10 @@ class ControlsTest(unittest.TestCase):
         self.assertNotIn("../", reply)
 
     def test_list_json_prints_offering_and_changes_nothing(self):
-        expected = {"version": 1, "models": [{"id": "qwen4-35b-a3b-nvfp4",
-                                              "contexts": [65536, 106496, 135168, 262144]}]}
+        expected = {"version": 1, "models": [
+            {"id": "atomicchat-qwen4-35b-a3b-uncensored-iq4-xs", "contexts": [65536, 106496, 135168, 262144]},
+            {"id": "qwen4-35b-a3b-nvfp4", "contexts": [65536, 106496, 135168, 262144]},
+        ]}
         for loaded in (False, True):
             with self.subTest(loaded=loaded), patch.object(self.control, "running", return_value=loaded), \
                     patch.object(self.control, "command", wraps=self.control.command) as command, \

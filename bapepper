@@ -3,29 +3,42 @@
 
 Usage:
   ./bapepper list     show available profiles without changing the model
+  ./bapepper list --json   print the model offering JSON on stdout only
   ./bapepper load     list profiles, pick one, ask the server to load it
   ./bapepper unload   ask the server to unload the current model
 
 Configuration comes from the environment:
-  BAPEPPER_HOST   server host          (default 127.0.0.1)
-  BAPEPPER_PORT   server port          (default 8766)
-  BAPEPPER_TOKEN  bearer token         (required; never printed)
+  BAPEPPER_HOST        server host          (default 127.0.0.1)
+  BAPEPPER_PORT        server port          (default 8766)
+  BAPEPPER_TOKEN       bearer token         (required; never printed)
+  BAPEPPER_HYBRID_DIR  sibling hybrid checkout directory (optional)
 
-The server speaks JSON: GET /profiles -> {"profiles": [...], "loaded": bool},
+After a confirmed load, "load" tells the trusted sibling ../opencode-hybrid/
+hybrid.py to refresh local bindings (--refresh-loaded ALIAS CONTEXT) when that
+checkout has a machine.json; otherwise the refresh is skipped. "load
+--no-refresh" opts out entirely. A failed refresh is a partial failure: the
+model stays loaded and nothing unloads or reloads automatically.
+
+The server speaks JSON: GET /profiles -> {"profiles": [...], "loaded": bool,
+"offering": {"version": 1, "models": [{"id": "<alias>", "contexts": [<tokens>]}]}},
 POST /load -> {"profile": "<exact name>"}, POST /unload -> {}.
-Every reply is {"message": "..."} on success or {"error": "..."} on failure.
+Every reply is {"message": "..."} on success or {"error": "..."} on failure;
+a confirmed load also carries the structured "alias" and "context_length".
 """
 
 import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 from http.client import HTTPConnection, HTTPException
+from pathlib import Path
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 TIMEOUT_SECONDS = 180
+HYBRID_TIMEOUT_SECONDS = 60
 
 
 class BapepperError(Exception):
@@ -120,7 +133,67 @@ def show_result(result):
     print(message if isinstance(message, str) else "Done.")
 
 
-def command_profiles(host, port, token, *, list_only):
+def refresh_problem(name, reason):
+    """A partial failure after a confirmed load: state all three facts."""
+    return BapepperError(
+        f"Loaded {name}, but {reason} Basalt stays loaded; "
+        "no automatic unload or reload will run."
+    )
+
+
+def hybrid_dir():
+    """Trusted sibling checkout: BAPEPPER_HYBRID_DIR, else next to this repo."""
+    override = os.environ.get("BAPEPPER_HYBRID_DIR")
+    if override is None:
+        return Path(__file__).resolve().parent.parent / "opencode-hybrid"
+    if not override.strip():
+        raise BapepperError("BAPEPPER_HYBRID_DIR is set but empty")
+    path = Path(override)
+    if not path.is_dir():
+        raise BapepperError(f"BAPEPPER_HYBRID_DIR is not an existing directory ({override!r})")
+    return path
+
+
+def load_metadata(result, name):
+    """Structured metadata only, cross-checked against the chosen profile."""
+    alias = result.get("alias")
+    context_length = result.get("context_length")
+    if (alias != name.split(" / ", 1)[0] or type(context_length) is not int
+            or context_length <= 0):
+        raise refresh_problem(
+            name, "the server sent no load metadata matching the chosen profile, "
+                  "so the hybrid refresh cannot run.")
+    return alias, context_length
+
+
+def refresh_hybrid(result, name):
+    """Adopt a confirmed load in the sibling hybrid checkout, or explain why not."""
+    alias, context_length = load_metadata(result, name)
+    try:
+        directory = hybrid_dir()
+    except BapepperError as exc:
+        raise refresh_problem(name, f"{exc}; the hybrid refresh cannot run.") from None
+    if not (directory / "machine.json").is_file():
+        print(f"[bapepper] Hybrid refresh skipped: no machine.json in {directory}.")
+        return
+    argv = [sys.executable, "-I", str(directory / "hybrid.py"),
+            "--refresh-loaded", alias, str(context_length)]
+    try:
+        # No shell, closed stdin, inherited environment, one bounded attempt.
+        completed = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                                   timeout=HYBRID_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise refresh_problem(name, "the hybrid refresh timed out "
+                                    f"after {HYBRID_TIMEOUT_SECONDS} seconds.") from None
+    except OSError as exc:
+        raise refresh_problem(name, f"the hybrid refresh could not start "
+                                    f"({exc.strerror or exc}).") from None
+    if completed.returncode != 0:
+        raise refresh_problem(name, f"the hybrid refresh failed "
+                                    f"(exit {completed.returncode}).")
+
+
+def command_profiles(host, port, token, *, list_only, refresh=True):
     data = request(host, port, token, "GET", "/profiles")
     profiles = data.get("profiles")
     if not isinstance(profiles, list) or not all(isinstance(name, str) for name in profiles):
@@ -139,12 +212,50 @@ def command_profiles(host, port, token, *, list_only):
     if name is None:
         print("Cancelled; nothing loaded.")
         return 0
-    show_result(request(host, port, token, "POST", "/load", {"profile": name}))
+    result = request(host, port, token, "POST", "/load", {"profile": name})
+    show_result(result)
+    if refresh:
+        refresh_hybrid(result, name)
     return 0
 
 
 def command_unload(host, port, token):
     show_result(request(host, port, token, "POST", "/unload", {}))
+    return 0
+
+
+def clean_offering(data):
+    """Validate the server offering; only whitelisted fields reach stdout."""
+    offering = data.get("offering")
+    if not isinstance(offering, dict):
+        raise BapepperError(
+            "This server does not support --json (legacy reply); use './bapepper list'."
+        )
+    if (offering.keys() - {"version", "models"}
+            or type(offering.get("version")) is not int or offering["version"] != 1
+            or not isinstance(offering.get("models"), list) or not offering["models"]):
+        raise BapepperError("Server sent a malformed model offering.")
+    models = []
+    aliases = set()
+    for model in offering["models"]:
+        if not isinstance(model, dict) or model.keys() - {"id", "contexts"}:
+            raise BapepperError("Server sent a malformed model offering.")
+        alias = model.get("id")
+        contexts = model.get("contexts")
+        if (not isinstance(alias, str) or not alias or len(alias) > 100 or alias in aliases
+                or not alias.isprintable() or alias != alias.strip() or " / " in alias
+                or not isinstance(contexts, list) or not contexts
+                or any(type(context) is not int or context <= 0 for context in contexts)
+                or len(set(contexts)) != len(contexts)):
+            raise BapepperError("Server sent a malformed model offering.")
+        aliases.add(alias)
+        models.append({"id": alias, "contexts": contexts})
+    return {"version": 1, "models": models}
+
+
+def command_list_json(host, port, token):
+    data = request(host, port, token, "GET", "/profiles")
+    print(json.dumps(clean_offering(data), separators=(",", ":")))
     return 0
 
 
@@ -154,19 +265,27 @@ def main():
         description="List, load or unload Basalt profiles through the bapepper server.",
         epilog=(
             "Environment: BAPEPPER_HOST (default 127.0.0.1), "
-            "BAPEPPER_PORT (default 8766), BAPEPPER_TOKEN (required)."
+            "BAPEPPER_PORT (default 8766), BAPEPPER_TOKEN (required), "
+            "BAPEPPER_HYBRID_DIR (optional sibling hybrid checkout)."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", help="Show available profiles without changing the model")
-    commands.add_parser("load", help="Pick a profile from a menu and load it")
+    listing = commands.add_parser("list", help="Show available profiles without changing the model")
+    listing.add_argument("--json", dest="json_output", action="store_true",
+                         help="print the model offering JSON on stdout only")
+    loading = commands.add_parser("load", help="Pick a profile from a menu and load it")
+    loading.add_argument("--no-refresh", dest="refresh", action="store_false", default=True,
+                         help="load only; do not refresh the sibling hybrid checkout")
     commands.add_parser("unload", help="Unload the currently loaded model")
     args = parser.parse_args()
     try:
         host, port, token = read_config()
         if args.command == "unload":
             return command_unload(host, port, token)
-        return command_profiles(host, port, token, list_only=args.command == "list")
+        if args.command == "list" and args.json_output:
+            return command_list_json(host, port, token)
+        return command_profiles(host, port, token, list_only=args.command == "list",
+                                refresh=getattr(args, "refresh", True))
     except BapepperError as exc:
         print(f"bapepper: {exc}", file=sys.stderr)
         return 1

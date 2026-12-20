@@ -162,13 +162,16 @@ and these endpoints answer `404`. The `./bapepper` client wraps them, configured
 
 | Method | Path | Body | Meaning |
 |---|---|---|---|
-| `GET` | `/profiles` | none | `{"profiles": [...names...], "loaded": bool}` — names are `"<model alias> / <profile alias>"`, e.g. `qwen4-35b-a3b-nvfp4 / 64k`; `loaded` means the wrapper-owned Basalt process is running, even while a model is still starting |
-| `POST` | `/load` | `{"profile": "<exact name>"}` | Load a profile; waits for the model up to ~150 s |
+| `GET` | `/profiles` | none | `{"profiles": [...names...], "loaded": bool, "offering": {...}}` — names are `"<model alias> / <profile alias>"`, e.g. `qwen4-35b-a3b-nvfp4 / 64k`; `loaded` means the wrapper-owned Basalt process is running, even while a model is still starting; `offering` is a whitelisted machine-readable summary of the same catalog (below) |
+| `POST` | `/load` | `{"profile": "<exact name>"}` | Load a profile; waits for the model up to ~150 s; a confirmed load also replies with the structured `alias` and `context_length` it loaded (below) |
 | `POST` | `/unload` | `{}` | Park Basalt, then stop the server the wrapper started |
 
 All three require `Authorization: Bearer <BAPEPPER_TOKEN>`. `GET /profiles` carries no body;
 both `POST`s must send `Content-Type: application/json` with a JSON body of 1–4096 bytes.
-Success replies are `{"message": ...}`; failures are `{"error": ...}`.
+Success replies are `{"message": ...}`; failures are `{"error": ...}`. A confirmed
+`POST /load` additionally carries the structured `"alias"` and `"context_length"` of the
+model it loaded, taken from the chosen flattened entry — never parsed from text — so clients
+can refresh the calling client without guessing.
 
 Semantics:
 
@@ -211,6 +214,33 @@ Semantics:
   `./bapepper list` is the same names in one shot: an authenticated `GET /profiles` that prints
   them in menu order, then exits — no prompt, and no state change whether the model is loaded
   or unloaded.
+- **`GET /profiles` also carries `offering`** — a whitelisted, machine-readable summary of the
+  catalog for other machines (e.g. the opencode-hybrid installer). One entry per model `alias`;
+  `contexts` are the distinct effective `max-context` values of that entry's profiles (a
+  profile's own value, else the entry `defaults`), ascending:
+
+  ```json
+  {"version": 1, "models": [{"id": "qwen4-35b-a3b-nvfp4", "contexts": [65536]}]}
+  ```
+
+  — exactly what the example entry above yields; the exact schema ships as
+  [`offering.example.json`](https://github.com/corya14/opencode-hybrid/blob/main/offering.example.json)
+  in the sibling opencode-hybrid checkout. Nothing else is carried: no paths, no settings, no profile names.
+  `./bapepper list --json` prints exactly this JSON on stdout only (validated client-side; the
+  token is never printed), and fails with a hint on a legacy server that does not send
+  `offering`.
+- **A confirmed `./bapepper load` auto-refreshes the sibling opencode-hybrid checkout** — only
+  the client that performed the load, and only after the server confirms with `alias` +
+  `context_length`: it runs the trusted sibling as `<same python> -I ../opencode-hybrid/hybrid.py
+  --refresh-loaded ALIAS CONTEXT` (no shell, closed stdin, 60 s timeout) when that checkout has
+  a `machine.json`; `BAPEPPER_HYBRID_DIR` overrides the path and `load --no-refresh` opts out.
+  `list`, `unload`, a cancelled pick and any failed load never refresh, and nothing reloads or
+  unloads automatically. A failed refresh is a partial failure: the model stays loaded, the
+  client exits non-zero — fix the cause, then retry just `hybrid.py --refresh-loaded ALIAS
+  CONTEXT`. On the other client machines re-run the installer; `/reload` in OpenCode if stale.
+  The refresh only edits client configs: nothing is deployed to this machine by the
+  opencode-hybrid installer, and the upgraded wrapper (this repo) is what supplies the load
+  confirmation the refresh needs.
 - **Profiles are read once at startup** — editing `profiles.json` needs a wrapper restart.
 - **Unload is two steps:** first Basalt's own `/pause` with `{"unload": true}`; only once Basalt
   confirms `unloaded` (or `not loaded`) does the wrapper stop the process tree **it** started (on

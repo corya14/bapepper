@@ -122,10 +122,31 @@ Safe setup:
    export BAPEPPER_HOST=basalt-host   # optional, default 127.0.0.1
    export BAPEPPER_PORT=8766          # optional, default 8766
    export BAPEPPER_TOKEN='replace-with-the-generated-secret'
+   # export BAPEPPER_HYBRID_DIR=/path/to/opencode-hybrid   # optional; default: the sibling ../opencode-hybrid
    ./bapepper list     # list models/profiles; no prompt or model changes — works loaded or unloaded
+   ./bapepper list --json  # machine-readable model offering JSON on stdout only — details in METRICS.md
    ./bapepper unload   # pause Basalt, stop the server, free the box
    ./bapepper load     # menu of "<alias> / <profile>" names; q quits without loading
+   # ./bapepper load --no-refresh   # load only; skip the automatic hybrid refresh below
    ```
+
+   **Automatic hybrid refresh.** A confirmed load is answered with `message` plus the
+   structured `alias` and `context_length` the server actually loaded — and only after a
+   confirmed `./bapepper load` does the client run the trusted sibling installer:
+   `<same python> -I ../opencode-hybrid/hybrid.py --refresh-loaded ALIAS CONTEXT` (no
+   shell, closed stdin, 60 s timeout), but only when that checkout has a `machine.json`
+   — otherwise it prints a skip notice and the load still stands. `BAPEPPER_HYBRID_DIR`
+   overrides the sibling path; `./bapepper load --no-refresh` opts out entirely.
+   `list`, `unload`, a cancelled pick (`q`) and any failed load never refresh, and
+   nothing reloads or unloads automatically. A failed refresh is a **partial failure**:
+   the model stays loaded, the client exits non-zero and names the cause — fix it, then
+   retry just the installer step from the hybrid checkout
+   (`python3 hybrid.py --refresh-loaded ALIAS CONTEXT`); on the other client machines
+   re-run the installer, and `/reload` in OpenCode if a session still shows the old
+   model. The refresh only edits client configs: the opencode-hybrid installer never
+   deploys anything to this machine, and the box must already run this **upgraded
+   wrapper** — its structured load confirmation is what makes the refresh possible.
+   Details: [METRICS.md](../METRICS.md#lifecycle-controls-opt-in).
 
 Rules of the road:
 

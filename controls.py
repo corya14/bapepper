@@ -75,6 +75,15 @@ def read_profiles(path):
     return catalog
 
 
+def build_offering(profiles):
+    """Whitelisted catalog summary: effective contexts per model alias, for machines."""
+    contexts = {}
+    for entry in profiles.values():
+        contexts.setdefault(entry["alias"], set()).add(entry["max-context"])
+    return {"version": 1, "models": [{"id": alias, "contexts": sorted(values)}
+                                     for alias, values in sorted(contexts.items())]}
+
+
 def port_in_use(port):
     with socket.socket() as probe:
         probe.settimeout(2)
@@ -189,13 +198,18 @@ class Controller:
             raise ControlError(409, "Basalt is already running. Unload first.")
         if not isinstance(name, str) or name not in self.profiles:
             raise ControlError(400, "Unknown profile.")
+        entry = self.profiles[name]
         self.start(name)
         deadline = time.monotonic() + 150
         while self.running() and not self.closing.wait(0.5):
             try:
                 status = upstream(self.port, "/v1/status")
                 if status.get("loaded") is True and not status.get("loading"):
-                    return {"message": f"Loaded {name}."}
+                    # Structured metadata from the chosen flattened entry only,
+                    # so the client can refresh the sibling without parsing text.
+                    return {"message": f"Loaded {name}.",
+                            "alias": entry["alias"],
+                            "context_length": entry["max-context"]}
             except (OSError, HTTPException, ControlError, ValueError):
                 pass  # The HTTP listener and model initialize separately.
             if time.monotonic() >= deadline:
@@ -209,7 +223,8 @@ class Controller:
             if self.closing.is_set():
                 raise ControlError(503, "Server is stopping.")
             if path == "/profiles":
-                return {"profiles": list(self.profiles), "loaded": self.running()}
+                return {"profiles": list(self.profiles), "loaded": self.running(),
+                        "offering": build_offering(self.profiles)}
             if path == "/unload" and data == {}:
                 return self.unload()
             if path == "/load" and isinstance(data, dict) and data.keys() == {"profile"}:

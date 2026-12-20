@@ -2,6 +2,7 @@
 """bapepper: a tiny stdlib client for the bapepper model server.
 
 Usage:
+  ./bapepper list     show available profiles without changing the model
   ./bapepper load     list profiles, pick one, ask the server to load it
   ./bapepper unload   ask the server to unload the current model
 
@@ -90,11 +91,15 @@ def request(host, port, token, method, path, payload=None):
         conn.close()
 
 
-def choose_profile(profiles):
-    """Numbered menu; returns the exact profile name, or None on q/EOF."""
+def show_profiles(profiles):
     print("Available profiles:")
     for number, name in enumerate(profiles, 1):
         print(f"  {number}. {name}")
+
+
+def choose_profile(profiles):
+    """Numbered menu; returns the exact profile name, or None on q/EOF."""
+    show_profiles(profiles)
     while True:
         try:
             choice = input(f"Load which profile? [1-{len(profiles)}, q to quit] ").strip()
@@ -115,11 +120,17 @@ def show_result(result):
     print(message if isinstance(message, str) else "Done.")
 
 
-def command_load(host, port, token):
+def command_profiles(host, port, token, *, list_only):
     data = request(host, port, token, "GET", "/profiles")
     profiles = data.get("profiles")
     if not isinstance(profiles, list) or not all(isinstance(name, str) for name in profiles):
         raise BapepperError("Server sent a malformed profile list.")
+    if list_only:
+        if profiles:
+            show_profiles(profiles)
+        else:
+            print("No profiles available.")
+        return 0
     if data.get("loaded"):
         raise BapepperError("A model is already loaded; run './bapepper unload' first.")
     if not profiles:
@@ -140,21 +151,22 @@ def command_unload(host, port, token):
 def main():
     parser = argparse.ArgumentParser(
         prog="bapepper",
-        description="Load or unload Basalt profiles through the bapepper server.",
+        description="List, load or unload Basalt profiles through the bapepper server.",
         epilog=(
             "Environment: BAPEPPER_HOST (default 127.0.0.1), "
             "BAPEPPER_PORT (default 8766), BAPEPPER_TOKEN (required)."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="Show available profiles without changing the model")
     commands.add_parser("load", help="Pick a profile from a menu and load it")
     commands.add_parser("unload", help="Unload the currently loaded model")
     args = parser.parse_args()
     try:
         host, port, token = read_config()
-        if args.command == "load":
-            return command_load(host, port, token)
-        return command_unload(host, port, token)
+        if args.command == "unload":
+            return command_unload(host, port, token)
+        return command_profiles(host, port, token, list_only=args.command == "list")
     except BapepperError as exc:
         print(f"bapepper: {exc}", file=sys.stderr)
         return 1

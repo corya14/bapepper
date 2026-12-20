@@ -72,6 +72,18 @@ class ControlsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_profiles(bad)
 
+    def test_list_is_read_only_loaded_or_unloaded(self):
+        expected = ["Available profiles:"] + [
+            f"  {i}. {name}" for i, name in enumerate(self.control.profiles, 1)
+        ]
+        for loaded in (False, True):
+            with self.subTest(loaded=loaded), patch.object(self.control, "running", return_value=loaded), \
+                    patch.object(self.control, "command", wraps=self.control.command) as command:
+                result = self.client("list", "1\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+                command.assert_called_once_with("/profiles", None)
+
     def test_menu_and_load(self):
         status, menu = self.request("/profiles")
         self.assertEqual(status, 200)

@@ -117,6 +117,7 @@ Safe setup:
    export BAPEPPER_HOST=basalt-host   # optional, default 127.0.0.1
    export BAPEPPER_PORT=8766          # optional, default 8766
    export BAPEPPER_TOKEN='replace-with-the-generated-secret'
+   ./bapepper list     # list models/profiles; no prompt or model changes — works loaded or unloaded
    ./bapepper unload   # pause Basalt, stop the server, free the box
    ./bapepper load     # menu of "<alias> / <profile>" names; q quits without loading
    ```

@@ -61,7 +61,7 @@ class ClientTests(unittest.TestCase):
                         XDG_CONFIG_HOME=str(self.root))
 
     def cli(self, *args, answers="", success=True):
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("bappeper")), *args],
+        result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("bapepper")), *args],
                                 text=True, input=answers, capture_output=True, env=self.env, timeout=10)
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         self.assertNotIn("test-secret", result.stderr + result.stdout)

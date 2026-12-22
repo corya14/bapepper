@@ -1,10 +1,10 @@
-# bappeper
+# bapepper
 
-**Basalt is the salt. bappeper is the pepper.**
+**Basalt is the salt. bapepper is the pepper.**
 
-bappeper is now a **client-only** repo for a [Basalt](https://github.com/jesdga95/basalt) inference
+bapepper is now a **client-only** repo for a [Basalt](https://github.com/jesdga95/basalt) inference
 server. The old `run_basalt.py` wrapper is gone: Basalt 0.9.0 (build `58307a5e67`) is launched
-**separately** on the Windows box, and `bappeper` talks to Basalt's **native** API directly —
+**separately** on the Windows box, and `bapepper` talks to Basalt's **native** API directly —
 `GET /v1/models`, `POST /v1/load`, `POST /v1/unload` — to list configured models, load and unload
 them, and optionally update **this machine's** OpenCode config for the model that is active.
 Python **standard library only**: nothing to `pip install`.
@@ -14,8 +14,8 @@ Coming from the wrapper version? See [Migration](#migration-from-the-wrapper-ver
 ## Setup
 
 ```sh
-git clone https://github.com/corya14/bappeper
-cd bappeper
+git clone https://github.com/corya14/bapepper
+cd bapepper
 git clone https://github.com/jesdga95/basalt.git basalt
 ```
 
@@ -55,7 +55,7 @@ unless you split out a separate web-port. Metrics live on the same port:
 [METRICS.md](../METRICS.md).
 
 By default **one model is loaded at startup**. A request naming any configured `alias` **swaps or
-reloads** that model automatically — `./bappeper load` is for preloading and confirming, not a
+reloads** that model automatically — `./bapepper load` is for preloading and confirming, not a
 prerequisite.
 
 ## AtomicChat operator setup
@@ -98,26 +98,26 @@ directory** — give each context its own. Restart Basalt to pick up config edit
 
 ## Client (Mac / LAN)
 
-The client machine needs only Python 3.10+ and this repo. `./bappeper` (prefix with `python3` if
+The client machine needs only Python 3.10+ and this repo. `./bapepper` (prefix with `python3` if
 the executable bit is not set) talks to the server's native API:
 
 ```sh
 export BASALT_URL='http://basalt-host:1235'   # optional; an HTTP(S) origin, default http://127.0.0.1:1235
 export BASALT_API_KEY='replace-with-your-key' # optional; only when Basalt runs with --api-key
-./bappeper list             # configured models, status, context lengths; --json for machine-readable
-./bappeper load             # menu of configured aliases; q quits without loading
-./bappeper load atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k
-# ./bappeper load atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k --no-refresh   # load only; skip the offer
-./bappeper sync             # replay the OpenCode offer for the loaded model; --dry-run previews
-./bappeper sync atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k --dry-run
-./bappeper unload           # native unload: frees the model, Basalt keeps running
-# ./bappeper unload atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k
+./bapepper list             # configured models, status, context lengths; --json for machine-readable
+./bapepper load             # menu of configured aliases; q quits without loading
+./bapepper load atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k
+# ./bapepper load atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k --no-refresh   # load only; skip the offer
+./bapepper sync             # replay the OpenCode offer for the loaded model; --dry-run previews
+./bapepper sync atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k --dry-run
+./bapepper unload           # native unload: frees the model, Basalt keeps running
+# ./bapepper unload atomicchat-qwen4-35b-a3b-uncensored-iq4-xs-64k
 ```
 
 Any model argument is the exact configured `alias` (or an interactive menu picks one).
 `--config-dir` and `--provider` are accepted by `load` and `sync`. Errors point at the likely
 cause: `401` (check `BASALT_API_KEY`), `403`, `409` (model busy). A load that succeeds but fails
-its OpenCode sync leaves the model loaded — fix and retry with `./bappeper sync`.
+its OpenCode sync leaves the model loaded — fix and retry with `./bapepper sync`.
 
 **OpenCode update (optional, after a confirmed load or on `sync`).** The client edits **this
 machine's** OpenCode config in place — no sibling checkout, nothing deployed:
@@ -151,7 +151,7 @@ machine's** OpenCode config in place — no sibling checkout, nothing deployed:
   carries no user info, so no key ever lands there.
 - **The raw `/metrics` payload may be sensitive** — the old filtered proxy is gone and Basalt's
   metrics are unfiltered. Guard the server port as above. Details: [METRICS.md](../METRICS.md).
-- `./bappeper` never prints or writes the key; it sends it only as an `Authorization` header to
+- `./bapepper` never prints or writes the key; it sends it only as an `Authorization` header to
   the origin you configured.
 
 ## Test
@@ -162,7 +162,7 @@ checkout and numpy and otherwise skips.
 
 ```sh
 curl http://127.0.0.1:1235/v1/models
-./bappeper list --json
+./bapepper list --json
 ```
 
 ## Migration from the wrapper version (breaking)
@@ -174,7 +174,7 @@ curl http://127.0.0.1:1235/v1/models
 | `BAPEPPER_HOST` / `BAPEPPER_PORT` / `BAPEPPER_TOKEN` | `BASALT_URL` (an HTTP(S) **origin**, no path) / `BASALT_API_KEY` |
 | `profiles.json` catalog; `GET /profiles` | `models` entries in `basalt_config.json` — one per context, unique alias; `GET /v1/models` |
 | `POST /load`/`POST /unload` with `{"profile": "<alias> / <profile>"}` | `POST /v1/load`/`POST /v1/unload` with `{"model": "<alias>"}` |
-| `./bappeper list --json` printing an `offering` schema | Prints `[{id, status, context_length}]` rows from `GET /v1/models` |
+| `./bapepper list --json` printing an `offering` schema | Prints `[{id, status, context_length}]` rows from `GET /v1/models` |
 | `unload` parks Basalt and **stops the process** | Native unload: the model unloads, **Basalt keeps running**; load it again later |
 | Wrapper auto-appends `--vision dynamic` | Config decides vision; nothing is appended |
 | OpenCode context aliases `<alias>-64k` etc. | Only the selected loaded model's native alias and its context |

@@ -1,92 +1,43 @@
-# Basalt Investigation: Stream Ends Without finish_reason + Scheduler/Slot Semantics
+# Basalt Investigation: Standalone Brief for the Mac Coding Agent
 
-Standalone brief for a coding agent on the **Windows Basalt host**. Work read-only first. Any load-generating or disruptive test requires explicit user approval. Deliver an evidence-backed report, not guesses.
-
-## Your mission
-
-OpenCode V2.6.6 subagents on a Mac talk to the LAN Basalt OpenAI-compatible `/v1` endpoint on port **1235**. They intermittently fail with:
+OpenCode V2.6.6 on a Mac, using subagents against a LAN Basalt OpenAI-compatible endpoint (`:1235/v1`), intermittently fails with:
 
 > `OpenAI Chat stream ended without finish_reason`
 
-(plus one recent `ECONNRESET` that was uncorrelated with anything else observed). Your job: determine server-side causes or contributing factors — scheduler/slot behavior, prefix reuse, timing semantics, cancellation, and SSE stream termination — and report findings with evidence, ranked fixes, and the client-side checks the user must do on the Mac.
+One uncorrelated `ECONNRESET` was also observed. **No root cause is proven.** You work the Mac side; a Windows observer works the server.
 
-## Known facts (treat as given; verify what you can)
+## Verified baseline — treat as given
 
-- **Client:** OpenCode V2.6.6 (Mac), subagents, LAN, OpenAI-compatible `/v1`, port 1235.
-- **Errors:** repeated "OpenAI Chat stream ended without finish_reason"; one recent ECONNRESET, uncorrelated.
-- **No evidence of a Python inference queue** in installer / bapepper / HybridEye (the batch runner is separate from serving).
-- **Server starts via `run_basalt.py`.**
-- **Wrapper metrics** at port **8766** `/metrics` report native counts.
-- **Active model:** AtomicChat Qwen4 35B A3B NVFP4, 256k context (262144), int8 KV cache.
-- **Scheduler snapshots during ordinary concurrent work** (NOT a controlled six-agent benchmark): `active=1 queued=2`, and once `active=0 queued=3`.
-- **12-row request sample:** prompt_tokens 60,722–112,180 (median ~83,041); median `duration_s` 48.3; median `ttft_s` 39.4; decode ~240 tok/s; **`reused` = 0 throughout**.
-- **Later 12 rows:** all slot 0, `reused` = 0; timestamps + duration imply **overlapping intervals for 11 adjacent pairs >1s** despite a reported single slot.
-- **Caveats:** samples may overlap; do **not** infer serial execution or six-agent latency from this data; **no proven cause yet**.
+On Windows loopback against Basalt **0.9.0** (build `58307a5e67`), single slot: 24/24 requests succeeded. Synthetic pattern: single user message with a changing suffix, 64,064–64,065 prompt tokens in a 262,144 context, shared-prefix vs independent sessions, concurrency 1/2/3/6, `max_tokens: 192`, `temperature: 0`, `stream: true`, `stream_options.include_usage: true`. Every stream ended `finish_reason: length` → usage chunk → `[DONE]` → EOF. Prefix reuse was 0 throughout. Headers arrived in 6–34 ms; max TTFT 41.064 s; max queue wait 34.52 s; max EOF 84.534 s. Windows logs also show the last six independent streams took 48.6–84.5 s server-side, and log IDs 6283–6333 record six 112-token continuation passes each re-reading ~64k tokens. The server terminated streams cleanly; the failure may be client- or network-path-related, but that is only a hypothesis.
 
 ## Ground rules
 
-1. **Read-only first:** read files, inspect configs, logs, `/metrics`, process list, command lines.
-2. **No** restarts, unloads, config changes, port opening, or extra load **without user approval** (Phase 2 test included).
-3. **Redact** secrets, API keys, and private prompt content in anything you quote; summarize config/log excerpts rather than dumping them.
-4. **Cite evidence:** file path + line number, log timestamp, metric field name. Not vibes.
-5. **No invented flags:** only claim a flag/behavior that the actual installed version and config support. Verify against the running build, not memory or docs of other versions.
+- Read-only first. No config changes, restarts, history edits, or publishing.
+- No load of any kind until the user explicitly approves the coordinated test in Phase 2.
+- Redact hostnames, paths, keys, and prompt content in anything you record.
+- No invented flags: verify behavior against the installed version.
 
-## Phase 1 — Read-only investigation
+## Phase 1 — Read-only Mac checks
 
-### 1. Actual version and launch path
-- Basalt/server version and engine build actually running (not what's on disk alone).
-- How the process is launched: `run_basalt.py` arguments, environment variables, service/scheduled task, working directory, user.
-- Capture the effective process command line.
+1. **Effective runtime**: actual installed Basalt and OpenCode service versions, model, and route the Mac reaches; any LAN-path proxy/gateway; its timeouts, retries, and buffering — including post-first-token deadlines.
+2. **OpenCode side**: subagent config, request timeouts, retry behavior, and the source of the `OpenAI Chat stream ended without finish_reason` error — which parser behavior triggers it (e.g., early EOF, missing field, close before `[DONE]`?). Report unavoidable differences in subagent payload/options vs a direct request.
+3. **Log correlation**: timestamps of recent failures, correlated with server-side logs the user supplies, in **UTC**, redacted.
 
-### 2. Effective config resolution
-- Which config file is actually in effect: `basalt/basalt_config.json` vs `basalt/basalt_config.bapepper.json` (paths relative to the bapepper root).
-- Profiles: `profiles.json` vs `profiles.example.json` (the example is not authoritative) and any active profile; how they merge/override.
-- Which engine binary is selected.
-- Resolve precedence and state the **effective merged config**: slots, context length, KV precision, batch/parallelism, prefix-cache settings, timeouts.
+## Hard stop
 
-### 3. Native scheduler and slots
-- How many slots does the native scheduler actually have? What does "slot 0" mean in the metrics?
-- Queue accounting: how can `active=0` coexist with `queued=3`? How can a single slot show >1s overlapping intervals for 11 adjacent pairs?
-- Check scheduler/slot settings and any recorded slot state.
+After Phase 1, **STOP and report**. Ask the user to notify the Windows observer and explicitly approve the coordinated test before you generate ANY load.
 
-### 4. KV cache, prefix reuse, VRAM
-- `reused` = 0 across all observed rows. Repeated prompts were **not** verified, so this does not establish shared prefixes or disabled caching — the prompts may simply not have shared a prefix. Check whether reuse was actually exercised: prefix cache on/off, slot rotation/eviction, actual prompt overlap.
-- KV cache size at 262144 context with int8 KV; VRAM budget and usage; any offload or reload signals.
+## Phase 2 — Coordinated test (only on user GO)
 
-### 5. Timing semantics
-- What do `ttft_s` and `duration_s` actually measure — queue wait + prefill, or pure prefill? Does duration include queue time?
-- Can intervals from these fields legitimately overlap? Median ttft ~39.4s: distinguish queue wait from prefill throughput as the explanation.
+Compare **direct LAN SSE** vs **OpenCode subagent** paths with synthetic requests matching the Windows baseline (single user message, 64,064–64,065 prompt tokens, changing suffix, shared vs independent, `max_tokens: 192`, `temperature: 0`, `stream: true`, `stream_options.include_usage: true`). Run the concurrency ladder **1/2/3/6** only as approved. Stop at the first failure or when unrelated traffic appears.
 
-### 6. Cancellations and SSE termination
-- Server-side cancellation path: client disconnect → slot cancel; any timeouts.
-- SSE close semantics: when is `finish_reason` set vs `[DONE]` emitted?
-- Enumerate the conditions under which the stream can end with **no** `finish_reason`: slot cancel, crash/reset, proxy/gateway timeout, connection close order.
+**Capture metadata only** — never header values, message bodies, or secrets:
 
-### 7. Log correlation
-- Pick timestamps of the observed stream errors (from client-side records if available, else server logs).
-- Correlate with server logs, slot events, cancellations, reloads, VRAM events by timestamp.
+- Pseudonymous request IDs, UTC timestamps
+- Per stream: header timing + HTTP status only, heartbeat, first token, `finish_reason`, usage, `[DONE]`, EOF
+- Longest gap between model deltas and between wire events, including SSE comments
+- HTTP error type, reset, cancellation, retries
 
-## Phase 2 — Optional controlled synthetic test (user approval required)
+## Deliverable
 
-Only after approval, at a quiet time, with a baseline `/metrics` + log snapshot taken first:
-
-- Concurrency ladder: **1, 2, 3, 6** parallel streaming requests.
-- Two patterns: **repeated shared prefix** vs **alternating independent sessions**.
-- Measure per request: TTFT, queue wait vs prefill vs decode throughput, finish_reason presence, `[DONE]` correctness, error rate.
-- Purpose: separate scheduler/queueing effects from prefix-reuse effects, and reproduce (or rule out) the missing-finish_reason condition under load.
-
-## Deliverables
-
-A report containing:
-
-1. **Findings** with evidence: file/line refs, log timestamps, metric fields, effective config values.
-2. **Confidence** per claim (high/medium/low, and what would raise it).
-3. **Next checks** if the cause isn't yet proven.
-4. **Ranked fixes** with tradeoffs and a rollback step for each.
-5. **Client-side checks needed on the Mac** — explicitly tell the user which OpenCode/subagent-side verifications are required (retry behavior, timeouts, LAN path), so the split between server-side and client-side work is clear.
-
-## Reporting rules
-
-- Redact secrets/private prompts; summarize dumps.
-- No unsupported-flag claims.
-- If evidence is ambiguous, say so — do not force a single cause. The one ECONNRESET is uncorrelated; don't build the story on it.
+Report to the user: findings with evidence, confidence per claim, and next steps (including what the Windows observer should check). If evidence is ambiguous, say so — do not force a single cause.

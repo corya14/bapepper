@@ -18,6 +18,7 @@ class OpenCodeTests(unittest.TestCase):
         self.url = "http://box:1235/v1"
         self.args = SimpleNamespace(config_dir=self.root, provider=None, dry_run=False)
         self.active = ("new", 65536)
+        self.catalog = {"new": 65536, "idle": 131072}
         self.calls = []
         self.verify = lambda: self.calls.append(None)
         self.config = {"providers": {"custom": {"settings": {"baseURL": self.url},
@@ -29,7 +30,7 @@ class OpenCodeTests(unittest.TestCase):
 
     def test_provider_only(self):
         with patch("builtins.input", side_effect=["none", "yes"]):
-            oc.sync(self.url, self.active, self.args, self.verify)
+            oc.sync(self.url, self.catalog, "new", self.args, self.verify)
         self.assertEqual(self.calls, [None])  # verified once, just before the write
         updated = json.loads(self.file.read_bytes())
         for key in ("model", "default_agent", "instructions"):
@@ -39,7 +40,7 @@ class OpenCodeTests(unittest.TestCase):
         self.assertEqual(provider["settings"]["baseURL"], self.url)
         models = provider["models"]
         self.assertEqual(models["old"], {"name": "keep"})
-        # The native ID only -- no context alias entries -- with the active context.
+        self.assertEqual(models["idle"]["limit"]["context"], 131072)
         self.assertEqual(models["new"], {"name": "new",
                                          "limit": {"context": 65536, "input": 65536,
                                                    "output": 32768}})
@@ -53,12 +54,12 @@ class OpenCodeTests(unittest.TestCase):
         for answers, preview in [(["1"], True), (["1", "n"], False), ([""], False)]:
             self.args.dry_run = preview
             with patch("builtins.input", side_effect=answers):
-                oc.sync(self.url, self.active, self.args, self.verify)
+                oc.sync(self.url, self.catalog, "new", self.args, self.verify)
             self.assertEqual(json.loads(self.file.read_bytes()), self.config)
             self.assertEqual(list(self.root.parent.iterdir()), [self.root])
         self.args.dry_run = False
         with patch("builtins.input", side_effect=["1", "y"]):
-            oc.sync(self.url, self.active, self.args, self.verify)
+            oc.sync(self.url, self.catalog, "new", self.args, self.verify)
         self.assertEqual(json.loads(self.file.read_bytes())["agents"]["only"],
                          {"model": "custom/new#high", "mode": "primary"})
 
@@ -66,10 +67,10 @@ class OpenCodeTests(unittest.TestCase):
         self.config["providers"]["second"] = {"settings": {"baseURL": self.url}}
         self.file.write_text(json.dumps(self.config))
         with self.assertRaises(ValueError):
-            oc.sync(self.url, self.active, self.args, self.verify)
+            oc.sync(self.url, self.catalog, "new", self.args, self.verify)
         self.args.provider = "second"
         with patch("builtins.input", side_effect=["none", "yes"]):
-            oc.sync(self.url, self.active, self.args, self.verify)
+            oc.sync(self.url, self.catalog, "new", self.args, self.verify)
         updated = json.loads(self.file.read_bytes())
         self.assertEqual(updated["providers"]["second"]["models"]["new"]["limit"]["context"], 65536)
         self.assertEqual(updated["providers"]["custom"]["models"], {"old": {"name": "keep"}})
@@ -119,22 +120,22 @@ class OpenCodeTests(unittest.TestCase):
         def stale():
             raise ValueError("Configuration changed during selection. Retry sync.")
         with patch("builtins.input", side_effect=["none", "y"]), self.assertRaises(ValueError):
-            oc.sync(self.url, self.active, self.args, stale)
+            oc.sync(self.url, self.catalog, "new", self.args, stale)
         self.assertEqual(list(self.root.parent.iterdir()), [self.root])
         self.assertEqual(json.loads(self.file.read_bytes()), self.config)
 
     def test_already_current_verifies(self):
         with patch("builtins.input", side_effect=["none", "yes"]):
-            oc.sync(self.url, self.active, self.args, self.verify)
+            oc.sync(self.url, self.catalog, "new", self.args, self.verify)
         self.assertEqual(self.calls, [None])
         before = self.file.read_bytes()
 
         def stale():
             raise ValueError("Stale live state.")
         with patch("builtins.input", side_effect=["none"]), self.assertRaises(ValueError):
-            oc.sync(self.url, self.active, self.args, stale)
+            oc.sync(self.url, self.catalog, "new", self.args, stale)
         with patch("builtins.input", side_effect=["none"]):
-            oc.sync(self.url, self.active, self.args, self.verify)
+            oc.sync(self.url, self.catalog, "new", self.args, self.verify)
         self.assertEqual(self.calls, [None, None])
         self.assertEqual(self.file.read_bytes(), before)
         self.assertEqual(len(list(self.root.parent.glob("opencode-backup-*"))), 1)
@@ -146,20 +147,22 @@ class OpenCodeTests(unittest.TestCase):
                          "ftp://box/v1", "http://user@box/v1", "http://user:pw@box/v1",
                          "http://box/v1?q=1", "http://box/v1#f", "http://bo;x/v1"]:
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
-                oc.sync(endpoint, self.active, self.args, self.verify)
+                oc.sync(endpoint, self.catalog, "new", self.args, self.verify)
         self.assertEqual(json.loads(self.file.read_bytes()), self.config)
         # A trailing slash is normalised; an IPv6 host is accepted.
         for endpoint in ("http://box:1235/v1/", "http://[::1]:1235/v1"):
             with self.subTest(endpoint=endpoint), patch("builtins.input", side_effect=["none", "n"]):
-                oc.sync(endpoint, self.active, self.args, self.verify)
+                oc.sync(endpoint, self.catalog, "new", self.args, self.verify)
             self.assertEqual(json.loads(self.file.read_bytes()), self.config)
 
-    def test_active_and_verify_validation(self):
-        for active in [None, ("new",), ("new", 1, 2), ("new", 0), ("new", -5),
-                       ("new", 65536.0), ("new", True), ("", 65536), ("new x", 65536),
-                       ("new", None)]:
-            with self.subTest(active=active), self.assertRaises(ValueError):
-                oc.sync(self.url, active, self.args, self.verify)
+    def test_catalog_and_verify_validation(self):
+        for catalog in [None, {}, ("new", 1), {"new": 0}, {"new": -5},
+                        {"new": 65536.0}, {"new": True}, {"": 65536}, {"new x": 65536},
+                        {"new": None}]:
+            with self.subTest(catalog=catalog), self.assertRaises(ValueError):
+                oc.sync(self.url, catalog, None, self.args, self.verify)
         with self.assertRaises(ValueError):
-            oc.sync(self.url, self.active, self.args, None)
+            oc.sync(self.url, self.catalog, "missing", self.args, self.verify)
+        with self.assertRaises(ValueError):
+            oc.sync(self.url, self.catalog, "new", self.args, None)
         self.assertEqual(json.loads(self.file.read_bytes()), self.config)

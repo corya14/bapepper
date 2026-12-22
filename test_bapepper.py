@@ -20,7 +20,7 @@ class ClientTests(unittest.TestCase):
                      {"id": "two", "status": {"value": "unloaded"}, "context_length": 131072}]
         self.failure = None
         self.reply_model = None
-        self.drift = False
+        self.drift = None
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -34,8 +34,8 @@ class ClientTests(unittest.TestCase):
                     self.send_error(test.failure)
                     return
                 if self.path == "/v1/models":
-                    if test.drift and len(test.calls) > 1:
-                        test.rows[0]["context_length"] *= 2
+                    if test.drift is not None and len(test.calls) > 1:
+                        test.rows[test.drift]["context_length"] *= 2
                     result = {"data": test.rows}
                 elif self.path in ("/v1/load", "/v1/unload"):
                     row = next(r for r in test.rows if r["id"] == body["model"])
@@ -72,7 +72,26 @@ class ClientTests(unittest.TestCase):
         self.rows[0]["private"] = "not exported"
         rows = json.loads(self.cli("list", "--json").stdout)
         self.assertEqual(rows[0], {"id": "one", "status": "loaded", "context_length": 65536})
+        self.assertEqual(rows[1], {"id": "two", "status": "unloaded", "context_length": 131072})
         self.assertEqual(self.calls, [("GET", "/v1/models", None, None)])
+
+    def test_root_catalog_list_and_idle_sync(self):
+        config = json.loads(Path(__file__).with_name("basalt_config.json").read_bytes())
+        packs = {"models/Qwen4-35B-A3B-NVFP4.basalt",
+                 "models/AtomicChat-Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt"}
+        self.assertCountEqual([(m["model"], m["max-context"]) for m in config["models"]],
+                              [(p, n * 1024) for p in packs for n in (64, 128, 256)])
+        self.rows = [{"id": m["alias"], "context_length": m["max-context"],
+                      "status": {"value": "unloaded"}} for m in config["models"]]
+        self.assertEqual([line.split() for line in self.cli("list").stdout.splitlines()],
+                         [[r["id"], "unloaded", str(r["context_length"])] for r in self.rows])
+        self.cli("sync", "--dry-run")
+        self.assertFalse(self.config.exists())
+        self.cli("sync", answers="y\n")
+        models = json.loads(self.config.read_bytes())["providers"]["basalt"]["models"]
+        self.assertEqual({k: v["limit"]["context"] for k, v in models.items()},
+                         {r["id"]: r["context_length"] for r in self.rows})
+        self.assertTrue(all(call[0] == "GET" for call in self.calls))
 
     def test_load_sync_unload(self):
         self.cli("load", answers="2\nnone\ny\n")
@@ -80,7 +99,7 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("test-secret", text)
         provider = json.loads(text)["providers"]["basalt"]
         self.assertEqual(provider["settings"]["baseURL"], self.url + "/v1")
-        self.assertEqual(list(provider["models"]), ["two"])
+        self.assertEqual(list(provider["models"]), ["one", "two"])
         self.assertEqual(provider["models"]["two"]["limit"]["context"], 131072)
         self.cli("sync", "two", "--dry-run", answers="none\n")
         self.cli("unload", "two")
@@ -127,10 +146,13 @@ class ClientTests(unittest.TestCase):
         self.assertTrue(all(call[0] == "GET" for call in self.calls))
 
     def test_recheck_before_write(self):
-        self.drift = True
-        self.cli("sync", answers="none\ny\n", success=False)
-        self.assertFalse(self.config.exists())
-        self.assertEqual([c[1] for c in self.calls], ["/v1/models"] * 2)
+        for index in (0, 1):
+            with self.subTest(changed=self.rows[index]["id"]):
+                self.calls.clear()
+                self.drift = index
+                self.cli("sync", answers="none\ny\n", success=False)
+                self.assertFalse(self.config.exists())
+                self.assertEqual([c[1] for c in self.calls], ["/v1/models"] * 2)
 
     def test_auth_failure_and_redirect_not_retried(self):
         for status in (401, 302):

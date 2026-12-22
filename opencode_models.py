@@ -1,12 +1,4 @@
-"""Optional, interactive OpenCode integration. Never starts or stops a model.
-
-The caller hands sync() one confirmed active model -- (alias, context) --
-plus a verify() callback that raises ValueError once the live state is
-stale: sync() calls it just before anything is written, and whenever the
-config turns out to be already current. No offering, catalog or HTTP live
-check lives here any more. Only the active model's native ID is merged into
-the provider entry; a small context caps the output budget below the window.
-"""
+"""Offer the Basalt catalog to OpenCode without starting or stopping models."""
 import json
 import os
 from pathlib import Path
@@ -78,16 +70,8 @@ def apply(root, changes):
         raise
 
 
-def sync(endpoint, active, args, verify):
-    """Offer the OpenCode update for one caller-confirmed active model.
-
-    endpoint  http(s) base URL string, validated down to a trailing /v1;
-              user info is refused, so no credentials ever reach the config
-    active    (alias, positive context int) the model the caller confirmed
-    args      config_dir, provider and optional dry_run
-    verify    callback raising ValueError on stale live state; called before
-              any write and whenever the config is already current
-    """
+def sync(endpoint, catalog, selected, args, verify):
+    """Merge every alias; only a confirmed loaded selection can retarget agents."""
     default = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
     root = (args.config_dir or default).expanduser().resolve()
     path = root / "opencode.json"
@@ -105,10 +89,12 @@ def sync(endpoint, active, args, verify):
             or url.query or url.fragment or not url.path.endswith("/v1")
             or re.search(r'[\s"\\`$;{}]', endpoint)):
         raise ValueError("Invalid /v1 inference endpoint.")
-    if (not isinstance(active, tuple) or len(active) != 2
-            or not isinstance(active[0], str) or not re.fullmatch(r"[\w./:-]+", active[0])
-            or type(active[1]) is not int or active[1] <= 0):
-        raise ValueError("Invalid active model: expected (alias, positive context).")
+    if not isinstance(catalog, dict) or not catalog or (selected is not None and selected not in catalog):
+        raise ValueError("Invalid model catalog or selection.")
+    for alias, context in catalog.items():
+        if (not isinstance(alias, str) or not re.fullmatch(r"[\w./:-]+", alias)
+                or type(context) is not int or context <= 0):
+            raise ValueError("Invalid model alias or context.")
     if not callable(verify):
         raise ValueError("A verify callback is required.")
     candidates = [key for key, value in config.get("providers", {}).items()
@@ -119,12 +105,16 @@ def sync(endpoint, active, args, verify):
     if not re.fullmatch(r"[\w.-]+", provider):
         raise ValueError("Invalid provider ID.")
     preview = getattr(args, "dry_run", False)
-    alias, context = active
+    print(f"OpenCode: {root} via {endpoint}")
+    for alias, context in catalog.items():
+        merge(config, provider, endpoint, (alias, context))
+        print(f"  {provider}/{alias} ({context} tokens)")
     try:
-        model = f"{provider}/{alias}"
-        print(f"OpenCode: {root} — {model} ({context} tokens) via {endpoint}")
-        edits = select_agents(root, config, model)
-        merge(config, provider, endpoint, active)
+        edits = {}
+        if selected is not None:
+            model = f"{provider}/{selected}"
+            print("Agent target:", model)
+            edits = select_agents(root, config, model)
         changes = {}
         if json.dumps(config) != original:
             changes[path] = old, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()

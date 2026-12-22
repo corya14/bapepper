@@ -1,4 +1,4 @@
-# Basalt is a separate checkout, including its builds, config and conversations.
+# Basalt is a separate checkout, including its builds.
 /basalt/
 /models/*
 !/models/.gitkeep
@@ -10,6 +10,7 @@
 *.safetensors
 *.bin
 basalt_config*.json
+!/basalt_config.json
 /profiles.json
 conversations/
 *.log

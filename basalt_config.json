@@ -1,0 +1,36 @@
+{
+  "version": 2,
+  "server": {"host": "0.0.0.0", "port": 1235},
+  "models": [
+    {
+      "alias": "qwen4-35b-a3b-nvfp4-64k",
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": 0, "kv": "int8", "max-context": 65536
+    },
+    {
+      "alias": "qwen4-35b-a3b-nvfp4-128k",
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": 0, "kv": "int8", "max-context": 131072
+    },
+    {
+      "alias": "qwen4-35b-a3b-nvfp4-256k",
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": 0, "kv": "int8", "max-context": 262144
+    },
+    {
+      "alias": "atomicchat-qwen4-35b-a3b-uncensored-1.8-nvfp4-64k",
+      "model": "models/AtomicChat-Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt",
+      "gpu": 0, "kv": "int8", "max-context": 65536
+    },
+    {
+      "alias": "atomicchat-qwen4-35b-a3b-uncensored-1.8-nvfp4-128k",
+      "model": "models/AtomicChat-Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt",
+      "gpu": 0, "kv": "int8", "max-context": 131072
+    },
+    {
+      "alias": "atomicchat-qwen4-35b-a3b-uncensored-1.8-nvfp4-256k",
+      "model": "models/AtomicChat-Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt",
+      "gpu": 0, "kv": "int8", "max-context": 262144
+    }
+  ]
+}

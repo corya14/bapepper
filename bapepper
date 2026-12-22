@@ -95,13 +95,18 @@ def select(models, command, name):
     return choices[int(answer) - 1]
 
 
-def binding(models, name):
-    row = models.get(name, {})
-    size = row.get("context_length")
-    if (row.get("status", {}).get("value") != "loaded"
-            or type(size) is not int or size <= 0):
-        raise ValueError("Cannot verify loaded model and context.")
-    return name, size
+def catalog(models, selected):
+    if selected is not None and models.get(selected, {}).get("status", {}).get("value") != "loaded":
+        raise ValueError("Cannot verify loaded model.")
+    if not models:
+        raise ValueError("No configured models.")
+    sizes = {}
+    for alias, row in models.items():
+        size = row.get("context_length")
+        if not size:
+            raise ValueError(f"Cannot verify context for {alias}.")
+        sizes[alias] = size
+    return sizes
 
 
 def run(args):
@@ -113,8 +118,13 @@ def run(args):
         if args.json:
             print(json.dumps(rows))
         else:
+            width = max((len(row["id"]) for row in rows), default=0)
             for row in rows:
-                print(f"{row['id']}\t{row['status']}\t{row['context_length'] or '-'}")
+                print(f"{row['id']:<{width}}  {row['status']:<10}  {row['context_length'] or '-'}")
+        return
+    if args.command == "sync" and args.model is None and not any(
+            row["status"]["value"] == "loaded" for row in models.values()):
+        sync_catalog(api, None, args, models)
         return
     name = select(models, args.command, args.model)
     if name is None:
@@ -134,7 +144,7 @@ def run(args):
         if args.no_refresh:
             return
     try:
-        sync_model(api, name, args, api.models() if args.command == "load" else models)
+        sync_catalog(api, name, args, api.models() if args.command == "load" else models)
     except (OSError, HTTPException, ValueError, ImportError) as exc:
         if args.command == "load":
             raise ValueError(f"Load succeeded but OpenCode sync failed: {exc} "
@@ -142,17 +152,17 @@ def run(args):
         raise
 
 
-def sync_model(api, name, args, models):
-    active = binding(models, name)
+def sync_catalog(api, name, args, models):
+    sizes = catalog(models, name)
 
     def verify():
-        if binding(api.models(), name) != active:
-            raise ValueError("Model context changed during selection. Retry sync.")
+        if catalog(api.models(), name) != sizes:
+            raise ValueError("Model catalog changed during selection. Retry sync.")
 
     # Also support python -I, which omits the script directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from opencode_models import sync
-    sync(api.endpoint, active, args, verify)
+    sync(api.endpoint, sizes, name, args, verify)
 
 
 def main():
@@ -165,7 +175,7 @@ def main():
         cmd = commands.add_parser(action, help={
             "load": "Load a configured model and offer OpenCode sync",
             "unload": "Unload a model without stopping Basalt",
-            "sync": "Update OpenCode for a loaded model without changing Basalt",
+            "sync": "Offer all configured models to OpenCode without changing Basalt",
         }[action])
         cmd.add_argument("model", nargs="?", help="Exact Basalt model ID")
         if action != "unload":

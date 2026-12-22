@@ -1,11 +1,6 @@
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import os
-from pathlib import Path
-import subprocess
-import sys
 import tempfile
-import threading
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -21,45 +16,35 @@ class OpenCodeTests(unittest.TestCase):
         self.root.mkdir()
         self.file = self.root / "opencode.json"
         self.url = "http://box:1235/v1"
-        self.args = SimpleNamespace(config_dir=self.root, endpoint=None, provider=None)
-        self.binding = ("new", 65536)
-        self.catalog = {"new": [65536, 131072]}
-        self.offer = {"version": 1, "models": [{"id": "new", "contexts": self.catalog["new"]}]}
+        self.args = SimpleNamespace(config_dir=self.root, provider=None, dry_run=False)
+        self.active = ("new", 65536)
+        self.calls = []
+        self.verify = lambda: self.calls.append(None)
         self.config = {"providers": {"custom": {"settings": {"baseURL": self.url},
                                                 "models": {"old": {"name": "keep"}}}},
                        "instructions": ["extra.md"], "default_agent": "mine", "model": "other/cloud"}
         self.file.write_text(json.dumps(self.config))
-        self.row = {"id": "new", "status": {"value": "loaded"}, "context_length": 65536}
-        mock = patch.object(oc, "HTTPConnection")
-        self.connection = mock.start()
-        self.addCleanup(mock.stop)
-        self.response = self.connection.return_value.getresponse.return_value
-        self.response.status = 200
-        self.response.read.return_value = json.dumps({"data": [self.row]}).encode()
 
-    def test_verified_inference(self):
-        self.assertEqual(oc.live_model(self.url, self.catalog, None), self.binding)
-        self.connection.return_value.request.assert_called_once_with(
-            "GET", "/v1/models", headers={"Accept": "application/json"})
-        for rows in [[], [self.row] * 2, [dict(self.row, context_length=True)],
-                     [dict(self.row, status={})], [dict(self.row, id="wrong")],
-                     [dict(self.row, context_length=131072)]]:
-            with self.subTest(rows=rows), self.assertRaises(ValueError):
-                self.response.read.return_value = json.dumps({"data": rows}).encode()
-                oc.live_model(self.url, self.catalog, self.binding)
+    # The offer and the write.
 
     def test_provider_only(self):
         with patch("builtins.input", side_effect=["none", "yes"]):
-            oc.sync("box", self.offer, self.args, self.binding)
+            oc.sync(self.url, self.active, self.args, self.verify)
+        self.assertEqual(self.calls, [None])  # verified once, just before the write
         updated = json.loads(self.file.read_bytes())
         for key in ("model", "default_agent", "instructions"):
             self.assertEqual(updated[key], self.config[key])
-        models = updated["providers"]["custom"]["models"]
+        provider = updated["providers"]["custom"]
+        self.assertEqual(provider["package"], "@opencode/ai/providers/openai-compatible")
+        self.assertEqual(provider["settings"]["baseURL"], self.url)
+        models = provider["models"]
         self.assertEqual(models["old"], {"name": "keep"})
-        self.assertEqual(models["new"]["limit"]["context"], 65536)
-        self.assertEqual(models["new-128k"]["modelID"], "new")
-        self.assertEqual(models["new-128k"]["limit"]["input"], 131072)
+        # The native ID only -- no context alias entries -- with the active context.
+        self.assertEqual(models["new"], {"name": "new",
+                                         "limit": {"context": 65536, "input": 65536,
+                                                   "output": 32768}})
         backups = list(self.root.parent.glob("opencode-backup-*/opencode.json"))
+        self.assertEqual(len(backups), 1)
         self.assertEqual(json.loads(backups[0].read_bytes()), self.config)
 
     def test_select_and_preview(self):
@@ -68,73 +53,113 @@ class OpenCodeTests(unittest.TestCase):
         for answers, preview in [(["1"], True), (["1", "n"], False), ([""], False)]:
             self.args.dry_run = preview
             with patch("builtins.input", side_effect=answers):
-                oc.sync("box", self.offer, self.args, None)
+                oc.sync(self.url, self.active, self.args, self.verify)
             self.assertEqual(json.loads(self.file.read_bytes()), self.config)
             self.assertEqual(list(self.root.parent.iterdir()), [self.root])
+        self.args.dry_run = False
         with patch("builtins.input", side_effect=["1", "y"]):
-            oc.sync("box", self.offer, self.args, None)
+            oc.sync(self.url, self.active, self.args, self.verify)
         self.assertEqual(json.loads(self.file.read_bytes())["agents"]["only"],
                          {"model": "custom/new#high", "mode": "primary"})
+
+    def test_provider_selection(self):
+        self.config["providers"]["second"] = {"settings": {"baseURL": self.url}}
+        self.file.write_text(json.dumps(self.config))
+        with self.assertRaises(ValueError):
+            oc.sync(self.url, self.active, self.args, self.verify)
+        self.args.provider = "second"
+        with patch("builtins.input", side_effect=["none", "yes"]):
+            oc.sync(self.url, self.active, self.args, self.verify)
+        updated = json.loads(self.file.read_bytes())
+        self.assertEqual(updated["providers"]["second"]["models"]["new"]["limit"]["context"], 65536)
+        self.assertEqual(updated["providers"]["custom"]["models"], {"old": {"name": "keep"}})
+
+    # Merge: native ID only, output budget vs. the context window.
 
     def test_conflicts(self):
         original = self.file.read_bytes()
         with self.assertRaises(ValueError):
-            oc.merge(self.config, "custom", "http://other", self.catalog, self.binding)
+            oc.merge(self.config, "custom", "http://other/v1", self.active)
         models = self.config["providers"]["custom"]["models"]
-        models["new-64k"] = {"modelID": "something-else"}
+        models["new"] = {"modelID": "something-else"}
         with self.assertRaises(ValueError):
-            oc.merge(self.config, "custom", self.url, self.catalog, self.binding)
+            oc.merge(self.config, "custom", self.url, self.active)
         with self.assertRaises(ValueError):
             oc.apply(self.root, {self.file: (b"stale", b"new")})
         self.assertEqual(self.file.read_bytes(), original)
 
-    def test_failed_live_check_does_not_write(self):
-        self.response.status = 503
+    def test_merge_limits(self):
+        # A small context caps the output budget just below the window.
+        config = {}
+        oc.merge(config, "basalt", self.url, ("tiny", 4096))
+        self.assertEqual(config["providers"]["basalt"]["models"]["tiny"],
+                         {"name": "tiny", "limit": {"context": 4096, "input": 4096,
+                                                    "output": 4095}})
+        # A fitting, already configured budget is kept.
+        config = {"providers": {"p": {"models": {"m": {"limit": {"output": 1024}}}}}}
+        oc.merge(config, "p", self.url, ("m", 65536))
+        self.assertEqual(config["providers"]["p"]["models"]["m"]["limit"],
+                         {"output": 1024, "context": 65536, "input": 65536})
+        # An over-budget output is clamped below the window.
+        config = {"providers": {"p": {"models": {"m": {"limit": {"output": 999999}}}}}}
+        oc.merge(config, "p", self.url, ("m", 65536))
+        self.assertEqual(config["providers"]["p"]["models"]["m"]["limit"]["output"], 65535)
+        # Bad budgets fail closed.
+        for output in [0, -1, "1024", True]:
+            config = {"providers": {"p": {"models": {"m": {"limit": {"output": output}}}}}}
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                oc.merge(config, "p", self.url, ("m", 65536))
+        # A context of one leaves no room to generate.
+        with self.assertRaises(ValueError):
+            oc.merge({}, "p", self.url, ("m", 1))
+
+    # The verify callback guards both writes.
+
+    def test_stale_verify_blocks_apply(self):
+        def stale():
+            raise ValueError("Configuration changed during selection. Retry sync.")
         with patch("builtins.input", side_effect=["none", "y"]), self.assertRaises(ValueError):
-            oc.sync("box", self.offer, self.args, self.binding)
+            oc.sync(self.url, self.active, self.args, stale)
         self.assertEqual(list(self.root.parent.iterdir()), [self.root])
         self.assertEqual(json.loads(self.file.read_bytes()), self.config)
 
-    def test_cli_load_and_standalone_sync(self):
-        calls = []
-        offer, row = self.offer, self.row
+    def test_already_current_verifies(self):
+        with patch("builtins.input", side_effect=["none", "yes"]):
+            oc.sync(self.url, self.active, self.args, self.verify)
+        self.assertEqual(self.calls, [None])
+        before = self.file.read_bytes()
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
+        def stale():
+            raise ValueError("Stale live state.")
+        with patch("builtins.input", side_effect=["none"]), self.assertRaises(ValueError):
+            oc.sync(self.url, self.active, self.args, stale)
+        with patch("builtins.input", side_effect=["none"]):
+            oc.sync(self.url, self.active, self.args, self.verify)
+        self.assertEqual(self.calls, [None, None])
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(len(list(self.root.parent.glob("opencode-backup-*"))), 1)
 
-            def reply(self, data):
-                calls.append((self.command, self.path, "Authorization" in self.headers))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(json.dumps(data).encode())
+    # Argument validation, all before anything is read for the offer.
 
-            def do_GET(self):
-                if self.path == "/profiles":
-                    self.reply({"profiles": ["new / small"], "offering": offer, "loaded": False})
-                else:
-                    self.reply({"data": [row]})
+    def test_endpoint_validation(self):
+        for endpoint in [None, 42, "", "box/v1", "http://box:1235", "http://box:1235/v1/models",
+                         "ftp://box/v1", "http://user@box/v1", "http://user:pw@box/v1",
+                         "http://box/v1?q=1", "http://box/v1#f", "http://bo;x/v1"]:
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                oc.sync(endpoint, self.active, self.args, self.verify)
+        self.assertEqual(json.loads(self.file.read_bytes()), self.config)
+        # A trailing slash is normalised; an IPv6 host is accepted.
+        for endpoint in ("http://box:1235/v1/", "http://[::1]:1235/v1"):
+            with self.subTest(endpoint=endpoint), patch("builtins.input", side_effect=["none", "n"]):
+                oc.sync(endpoint, self.active, self.args, self.verify)
+            self.assertEqual(json.loads(self.file.read_bytes()), self.config)
 
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                self.reply({"message": "Loaded.", "alias": "new", "context_length": 65536})
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-        env = dict(os.environ, BAPEPPER_HOST="127.0.0.1", BAPEPPER_PORT=str(server.server_port),
-                   BAPEPPER_TOKEN="test-only", XDG_CONFIG_HOME=str(self.root.parent))
-        agent = self.root / "agents" / "personal.md"
-        agent.parent.mkdir()
-        agent.write_text('---\nmodel: "other/prior#high"\n---\nCustom prompt\n')
-        for command, answers in [("load", "1\n1\ny\n"), ("sync", "none\ny\n")]:
-            result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("bapepper")),
-                                     command, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1"],
-                                    text=True, input=answers, capture_output=True, env=env, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("basalt/new#high", agent.read_text())
-            self.assertTrue(agent.read_text().endswith("Custom prompt\n"))
-        self.assertEqual(calls.count(("POST", "/load", True)), 1)
-        self.assertIn(("GET", "/v1/models", False), calls)
-        self.assertNotIn(("GET", "/v1/models", True), calls)
+    def test_active_and_verify_validation(self):
+        for active in [None, ("new",), ("new", 1, 2), ("new", 0), ("new", -5),
+                       ("new", 65536.0), ("new", True), ("", 65536), ("new x", 65536),
+                       ("new", None)]:
+            with self.subTest(active=active), self.assertRaises(ValueError):
+                oc.sync(self.url, active, self.args, self.verify)
+        with self.assertRaises(ValueError):
+            oc.sync(self.url, self.active, self.args, None)
+        self.assertEqual(json.loads(self.file.read_bytes()), self.config)

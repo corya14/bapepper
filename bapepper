@@ -1,277 +1,188 @@
 #!/usr/bin/env python3
-"""bapepper: a tiny stdlib client for the bapepper model server.
-
-Usage:
-  ./bapepper list     show available profiles without changing the model
-  ./bapepper list --json   print the model offering JSON on stdout only
-  ./bapepper load     list profiles, pick one, ask the server to load it
-  ./bapepper unload   ask the server to unload the current model
-  ./bapepper sync     offer OpenCode changes for the already loaded model
-
-Configuration comes from the environment:
-  BAPEPPER_HOST        server host          (default 127.0.0.1)
-  BAPEPPER_PORT        server port          (default 8766)
-  BAPEPPER_TOKEN       bearer token         (required; never printed)
-
-After a confirmed load, offer to update the local OpenCode provider and
-selected agents. --no-refresh opts out. Never reload or unload on failure.
-
-The server speaks JSON: GET /profiles -> {"profiles": [...], "loaded": bool,
-"offering": {"version": 1, "models": [{"id": "<alias>", "contexts": [<tokens>]}]}},
-POST /load -> {"profile": "<exact name>"}, POST /unload -> {}.
-Every reply is {"message": "..."} on success or {"error": "..."} on failure;
-a confirmed load also carries the structured "alias" and "context_length".
-"""
-
+"""Manage models on a running Basalt server."""
 import argparse
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import json
 import os
-import socket
-import sys
-from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8766
-TIMEOUT_SECONDS = 180
-
-
-class BapepperError(Exception):
-    """A fatal problem whose message is safe to show (contains no secrets)."""
+import re
+import sys
+from urllib.parse import urlsplit
 
 
-def read_config():
-    host = (os.environ.get("BAPEPPER_HOST") or "").strip() or DEFAULT_HOST
-    token = (os.environ.get("BAPEPPER_TOKEN") or "").strip()
-    if not token:
-        raise BapepperError("BAPEPPER_TOKEN is not set; export the server token first.")
-    if not token.isascii() or not token.isprintable():
-        raise BapepperError("BAPEPPER_TOKEN must be printable ASCII.")
-    if any(ch.isspace() or ch in "/?#@" for ch in host):
-        raise BapepperError("BAPEPPER_HOST must be a hostname or IP address, not a URL.")
-    raw_port = (os.environ.get("BAPEPPER_PORT") or "").strip() or str(DEFAULT_PORT)
-    try:
-        port = int(raw_port)
-    except ValueError:
-        raise BapepperError(f"BAPEPPER_PORT must be a number; got {raw_port!r}.") from None
-    if not 1 <= port <= 65535:
-        raise BapepperError("BAPEPPER_PORT must be between 1 and 65535.")
-    return host, port, token
+class Basalt:
+    def __init__(self):
+        origin = os.getenv("BASALT_URL", "http://127.0.0.1:1235").rstrip("/")
+        url = urlsplit(origin)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
+                or url.username is not None or url.path or re.search(r'[\s"\\`$;{}?#]', origin)):
+            raise ValueError("BASALT_URL must be an HTTP(S) origin, e.g. http://box:1235")
+        self.endpoint = origin + "/v1"
+        self.url = url
+        self.headers = {"Accept": "application/json"}
+        key = os.getenv("BASALT_API_KEY")
+        if key:
+            if not key.isascii() or not key.isprintable():
+                raise ValueError("Invalid BASALT_API_KEY.")
+            self.headers["Authorization"] = "Bearer " + key
 
-
-def request(host, port, token, method, path, payload=None):
-    """One attempt only (no retries), redirects are never followed, 180s timeout."""
-    conn = HTTPConnection(host, port, timeout=TIMEOUT_SECONDS)
-    try:
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    def request(self, action, model=None):
+        connection = HTTPSConnection if self.url.scheme == "https" else HTTPConnection
+        conn = connection(self.url.hostname, self.url.port, timeout=180)
+        headers = self.headers.copy()
         body = None
-        if payload is not None:
-            # Encode ourselves: profile names may contain non-Latin-1 characters.
-            body = json.dumps(payload).encode("utf-8")
+        if model is not None:
             headers["Content-Type"] = "application/json"
+            body = json.dumps({"model": model})
         try:
-            conn.request(method, path, body=body, headers=headers)
+            conn.request("GET" if body is None else "POST", "/v1/" + action, body, headers)
             response = conn.getresponse()
-            status = response.status
-            raw = response.read()
-        except (TimeoutError, socket.timeout):
-            raise BapepperError(
-                f"Timed out after {TIMEOUT_SECONDS}s waiting for {host}:{port}."
-            ) from None
-        except OSError as exc:
-            raise BapepperError(f"Cannot reach bapepper at {host}:{port}: {exc}") from None
-        except HTTPException as exc:
-            raise BapepperError(f"Broken reply from bapepper at {host}:{port}: {exc}") from None
-        if 300 <= status < 400:
-            raise BapepperError(
-                f"Server replied with a redirect (HTTP {status}); not following it."
-            )
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            data = None
-        if isinstance(data, dict) and isinstance(data.get("error"), str):
-            raise BapepperError(f"Server error (HTTP {status}): {data['error']}")
-        if status != 200 or not isinstance(data, dict):
-            raise BapepperError(f"Unexpected reply from server (HTTP {status}).")
-        return data
-    finally:
-        conn.close()
+            if response.status != 200:
+                hint = {401: "Check BASALT_API_KEY.", 403: "Access denied.",
+                        409: "Check whether the model is busy."}.get(response.status, "")
+                raise ValueError(f"Basalt /v1/{action}: HTTP {response.status}. {hint}".strip())
+            raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("Basalt response exceeds 4 MiB.")
+            data = json.loads(raw)
+            if not isinstance(data, dict) or "error" in data:
+                raise ValueError(f"Invalid Basalt /v1/{action} response.")
+            return data
+        finally:
+            conn.close()
+
+    def models(self):
+        rows = self.request("models").get("data")
+        if not isinstance(rows, list):
+            raise ValueError("Expected a /v1/models data array.")
+        models = {}
+        for row in rows:
+            name = row.get("id") if isinstance(row, dict) else None
+            if (not isinstance(name, str) or not name.strip() or not name.isprintable()
+                    or name in models or not isinstance(row.get("status"), dict)):
+                raise ValueError("Invalid or duplicate Basalt model.")
+            state = row["status"].get("value")
+            if not isinstance(state, str) or not state.strip() or not state.isprintable():
+                raise ValueError("Invalid Basalt model status.")
+            size = row.get("context_length")
+            if size is not None and (type(size) is not int or size < 0):
+                raise ValueError("Invalid Basalt context length.")
+            models[name] = row
+        return models
 
 
-def show_profiles(profiles):
-    print("Available profiles:")
-    for number, name in enumerate(profiles, 1):
-        print(f"  {number}. {name}")
-
-
-def choose_profile(profiles):
-    """Numbered menu; returns the exact profile name, or None on q/EOF."""
-    show_profiles(profiles)
-    while True:
-        try:
-            choice = input(f"Load which profile? [1-{len(profiles)}, q to quit] ").strip()
-        except EOFError:
-            print()
-            return None
-        if choice.lower() == "q":
-            return None
-        if choice.isdecimal() and len(choice) <= 10:
-            number = int(choice)
-            if 1 <= number <= len(profiles):
-                return profiles[number - 1]
-        print("Please enter a number from the menu, or q to quit.")
-
-
-def show_result(result):
-    message = result.get("message")
-    print(message if isinstance(message, str) else "Done.")
-
-
-def refresh_problem(name, reason):
-    """A partial failure after a confirmed load: state all three facts."""
-    return BapepperError(
-        f"Loaded {name}, but {reason} Basalt stays loaded; "
-        "no automatic unload or reload will run."
-    )
-
-
-def load_metadata(result, name):
-    """Structured metadata only, cross-checked against the chosen profile."""
-    alias = result.get("alias")
-    context_length = result.get("context_length")
-    if (alias != name.split(" / ", 1)[0] or type(context_length) is not int
-            or context_length <= 0):
-        raise refresh_problem(
-            name, "the server sent no load metadata matching the chosen profile, "
-                  "so the OpenCode update cannot run.")
-    return alias, context_length
-
-
-def update_opencode(host, data, args, expected=None):
-    # Also support invocation via python -I, which omits the script directory.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+def select(models, command, name):
+    choices = [key for key, row in models.items()
+               if command == "load" or row["status"]["value"] == "loaded"]
+    if name is not None:
+        if name not in choices:
+            raise ValueError("Model not available for this action. Check './bapepper list'.")
+        return name
+    if not choices:
+        raise ValueError("No configured models." if command == "load" else "No loaded models.")
+    if command != "load" and len(choices) == 1:
+        return choices[0]
+    for i, key in enumerate(choices, 1):
+        print(f"  {i}. {key}")
     try:
-        from opencode_models import sync
-        sync(host, clean_offering(data), args, expected)
-    except (ImportError, OSError, HTTPException, AttributeError, KeyError, TypeError) as exc:
-        raise BapepperError(f"OpenCode update failed ({type(exc).__name__}).") from None
-    except ValueError as exc:
-        raise BapepperError(f"OpenCode update failed: {exc}") from None
-    finally:
-        sys.path.pop(0)
+        answer = input(f"{command.capitalize()} which model? [number or q] ").strip()
+    except EOFError:
+        return None
+    if answer.lower() == "q":
+        return None
+    if not answer.isdecimal() or not 1 <= int(answer) <= len(choices):
+        raise ValueError("Invalid selection.")
+    return choices[int(answer) - 1]
 
 
-def command_profiles(host, port, token, args):
-    data = request(host, port, token, "GET", "/profiles")
-    profiles = data.get("profiles")
-    if not isinstance(profiles, list) or not all(isinstance(name, str) for name in profiles):
-        raise BapepperError("Server sent a malformed profile list.")
+def binding(models, name):
+    row = models.get(name, {})
+    size = row.get("context_length")
+    if (row.get("status", {}).get("value") != "loaded"
+            or type(size) is not int or size <= 0):
+        raise ValueError("Cannot verify loaded model and context.")
+    return name, size
+
+
+def run(args):
+    api = Basalt()
+    models = api.models()
     if args.command == "list":
-        if profiles:
-            show_profiles(profiles)
+        rows = [{"id": key, "status": row["status"]["value"],
+                 "context_length": row.get("context_length")} for key, row in models.items()]
+        if args.json:
+            print(json.dumps(rows))
         else:
-            print("No profiles available.")
-        return 0
-    if data.get("loaded"):
-        raise BapepperError("A model is already loaded; run './bapepper unload' first.")
-    if not profiles:
-        raise BapepperError("The server has no profiles to load.")
-    name = choose_profile(profiles)
+            for row in rows:
+                print(f"{row['id']}\t{row['status']}\t{row['context_length'] or '-'}")
+        return
+    name = select(models, args.command, args.model)
     if name is None:
-        print("Cancelled; nothing loaded.")
-        return 0
-    result = request(host, port, token, "POST", "/load", {"profile": name})
-    show_result(result)
-    if args.refresh:
-        expected = load_metadata(result, name)
-        try:
-            update_opencode(host, data, args, expected)
-        except BapepperError as exc:
-            raise refresh_problem(name, f"{exc} Retry with 'bapepper sync'.") from None
-    return 0
+        return
+    if args.command == "unload":
+        result = api.request("unload", name)
+        if result.get("model") != name or result.get("status") not in ("unloaded", "not loaded"):
+            raise ValueError("Basalt did not confirm unload.")
+        print(f"{name}: {result['status']}")
+        return
+    if args.command == "load":
+        result = api.request("load", name)
+        if (result.get("model") != name or result.get("status") != "loaded"
+                or result.get("loaded") is not True):
+            raise ValueError("Basalt did not confirm load.")
+        print(f"{name}: loaded", flush=True)
+        if args.no_refresh:
+            return
+    try:
+        sync_model(api, name, args, api.models() if args.command == "load" else models)
+    except (OSError, HTTPException, ValueError, ImportError) as exc:
+        if args.command == "load":
+            raise ValueError(f"Load succeeded but OpenCode sync failed: {exc} "
+                             "Retry with './bapepper sync'; no unload was attempted.") from None
+        raise
 
 
-def command_unload(host, port, token):
-    show_result(request(host, port, token, "POST", "/unload", {}))
-    return 0
+def sync_model(api, name, args, models):
+    active = binding(models, name)
 
+    def verify():
+        if binding(api.models(), name) != active:
+            raise ValueError("Model context changed during selection. Retry sync.")
 
-def clean_offering(data):
-    """Validate the server offering; only whitelisted fields reach stdout."""
-    offering = data.get("offering")
-    if not isinstance(offering, dict):
-        raise BapepperError(
-            "This server does not support --json (legacy reply); use './bapepper list'."
-        )
-    if (offering.keys() - {"version", "models"}
-            or type(offering.get("version")) is not int or offering["version"] != 1
-            or not isinstance(offering.get("models"), list) or not offering["models"]):
-        raise BapepperError("Server sent a malformed model offering.")
-    models = []
-    aliases = set()
-    for model in offering["models"]:
-        if not isinstance(model, dict) or model.keys() - {"id", "contexts"}:
-            raise BapepperError("Server sent a malformed model offering.")
-        alias = model.get("id")
-        contexts = model.get("contexts")
-        if (not isinstance(alias, str) or not alias or len(alias) > 100 or alias in aliases
-                or not alias.isprintable() or alias != alias.strip() or " / " in alias
-                or not isinstance(contexts, list) or not contexts
-                or any(type(context) is not int or context <= 0 for context in contexts)
-                or len(set(contexts)) != len(contexts)):
-            raise BapepperError("Server sent a malformed model offering.")
-        aliases.add(alias)
-        models.append({"id": alias, "contexts": contexts})
-    return {"version": 1, "models": models}
-
-
-def command_list_json(host, port, token):
-    data = request(host, port, token, "GET", "/profiles")
-    print(json.dumps(clean_offering(data), separators=(",", ":")))
-    return 0
+    # Also support python -I, which omits the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from opencode_models import sync
+    sync(api.endpoint, active, args, verify)
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        prog="bapepper",
-        description="List, load or unload Basalt profiles through the bapepper server.",
-        epilog=(
-            "Environment: BAPEPPER_HOST (default 127.0.0.1), "
-            "BAPEPPER_PORT (default 8766), BAPEPPER_TOKEN (required)."
-        ),
-    )
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "BASALT_URL defaults to http://127.0.0.1:1235. Set BASALT_API_KEY for bearer auth."))
     commands = parser.add_subparsers(dest="command", required=True)
-    listing = commands.add_parser("list", help="Show available profiles without changing the model")
-    listing.add_argument("--json", dest="json_output", action="store_true",
-                         help="print the model offering JSON on stdout only")
-    loading = commands.add_parser("load", help="Pick a profile from a menu and load it")
-    loading.add_argument("--no-refresh", dest="refresh", action="store_false", default=True,
-                         help="load only; skip OpenCode")
-    syncing = commands.add_parser("sync", help="Update OpenCode without changing the loaded profile")
-    syncing.add_argument("--dry-run", action="store_true")
-    for cmd in (loading, syncing):
-        cmd.add_argument("--config-dir", type=Path)
-        cmd.add_argument("--provider", help="OpenCode provider ID (default: matching endpoint or basalt)")
-        cmd.add_argument("--endpoint", help="Inference base URL (default: http://HOST:1235/v1)")
-    commands.add_parser("unload", help="Unload the currently loaded model")
-    args = parser.parse_args()
+    listing = commands.add_parser("list", help="Show model IDs, status and context lengths")
+    listing.add_argument("--json", action="store_true")
+    for action in ("load", "unload", "sync"):
+        cmd = commands.add_parser(action, help={
+            "load": "Load a configured model and offer OpenCode sync",
+            "unload": "Unload a model without stopping Basalt",
+            "sync": "Update OpenCode for a loaded model without changing Basalt",
+        }[action])
+        cmd.add_argument("model", nargs="?", help="Exact Basalt model ID")
+        if action != "unload":
+            cmd.add_argument("--config-dir", type=Path)
+            cmd.add_argument("--provider", help="OpenCode provider ID")
+        if action == "load":
+            cmd.add_argument("--no-refresh", action="store_true", help="Skip OpenCode sync")
+        if action == "sync":
+            cmd.add_argument("--dry-run", action="store_true")
     try:
-        host, port, token = read_config()
-        if args.command == "unload":
-            return command_unload(host, port, token)
-        if args.command == "list" and args.json_output:
-            return command_list_json(host, port, token)
-        if args.command == "sync":
-            update_opencode(host, request(host, port, token, "GET", "/profiles"), args)
-            return 0
-        return command_profiles(host, port, token, args)
-    except BapepperError as exc:
+        run(parser.parse_args())
+    except (OSError, HTTPException, ValueError, ImportError) as exc:
         print(f"bapepper: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("bapepper: interrupted.", file=sys.stderr)
         return 130
+    return 0
 
 
 if __name__ == "__main__":

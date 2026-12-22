@@ -2,8 +2,20 @@
 
 **Basalt is the salt. bapepper is the pepper.**
 
+## Start Basalt (Windows, local setup)
+
+```powershell
+cd C:\Users\corya\projects\basalt\basalt
+.\bin\basalt.exe serve --config basalt_config.bapepper.json --vision dynamic
+```
+
+Existing local setup: the **untracked** nested `basalt_config.bapepper.json` serves one AtomicChat
+262144 model — alias `atomicchat-qwen4-35b-a3b-uncensored-1.8-nvfp4` — on port **1235**;
+`--vision dynamic` is passed explicitly because this local config omits it. Distinct from the
+tracked six-alias root config of [Setup](#setup); upgrade/rollback guide: [BASALT_UPGRADE.md](../BASALT_UPGRADE.md).
+
 bapepper is now a **client-only** repo for a [Basalt](https://github.com/jesdga95/basalt) inference
-server. The old `run_basalt.py` wrapper is gone: Basalt 0.9.0 (build `58307a5e67`) is launched
+server. The old `run_basalt.py` wrapper is gone: Basalt 0.10.0 (build `e4f1b2f5e7`) is launched
 **separately** on the Windows box, and `bapepper` talks to Basalt's **native** API directly —
 `GET /v1/models`, `POST /v1/load`, `POST /v1/unload` — to list configured models, load and unload
 them, and optionally merge the whole catalog into **this machine's** OpenCode config, retargeting
@@ -29,8 +41,8 @@ config expects exactly two:
 
 ### Prerequisites (server)
 
-- **A built engine — Windows `basalt/bin/basalt.exe`**, build `58307a5e67`. Build upstream Basalt
-  yourself (Blackwell box, CUDA toolkit); the
+- **A built engine — Windows `basalt/bin/basalt.exe`**, build `e4f1b2f5e7` (**v0.10.0**). Build
+  upstream Basalt yourself (Blackwell box, CUDA toolkit); the
   [upstream build docs](https://github.com/jesdga95/basalt/blob/HEAD/docs/building.md) cover the
   toolchain and run-time DLL requirements.
 - **`./basalt_config.json` at the repo root** — tracked, and the shipped catalog: **six aliases**,
@@ -51,11 +63,12 @@ config expects exactly two:
   ```
 
   Full schema:
-  [Basalt model configuration](https://github.com/jesdga95/basalt/blob/58307a5e67/docs/configuration/models.md).
-  Vision is **no longer auto-added** — no `--vision dynamic` is appended anywhere, so the config
-  alone decides vision (`dynamic`, `off`, `cpu`, or a GPU index); text-only packs without an image
-  encoder/projector must set `off` explicitly if needed. **Don't point two entries at a shared
-  disk cache directory** — give each context its own.
+  [Basalt model configuration](https://github.com/jesdga95/basalt/blob/e4f1b2f5e7/docs/configuration/models.md).
+  Vision is **no longer auto-added** — nothing appends `--vision dynamic` for you; it is a
+  command-line flag (the startup block at the top passes it), and otherwise the config decides
+  vision (`dynamic`, `off`, `cpu`, or a GPU index; the tracked six-alias config carries no
+  `vision` key). Text-only packs without an image encoder/projector must set `off` explicitly if
+  needed. **Don't point two entries at a shared disk cache directory** — give each context its own.
 - **Python 3.10+** — only the client and its tests need it, and they are standard library only.
   A client machine (e.g. a Mac) needs just this repo and Python: **no Basalt checkout, no build**.
 
@@ -72,7 +85,8 @@ The native server answers on `server.host`:`server.port` — the shipped config 
 by default (see [Security](#security)). The human pages `/`, `/docs` and the `/api-monitor`
 dashboard are served from that same port by default, unless you split out a separate web-port.
 Metrics live on the same port: [METRICS.md](../METRICS.md). Restart Basalt to pick up config
-edits.
+edits. Rebuilding the engine, or rolling a build back:
+[BASALT_UPGRADE.md](../BASALT_UPGRADE.md).
 
 By default **one model is loaded at startup**. A request naming any configured `alias` **swaps or
 reloads** that model automatically — `./bapepper load` is for preloading and confirming, not a
@@ -178,14 +192,14 @@ curl http://127.0.0.1:1235/v1/models
 
 | Old (wrapper) | Now |
 |---|---|
-| `python run_basalt.py` launches and owns Basalt | Basalt is launched by hand from the repo root: `.\basalt\bin\basalt.exe serve --config .\basalt_config.json` (build `58307a5e67`) |
+| `python run_basalt.py` launches and owns Basalt | Basalt is launched by hand from the repo root: `.\basalt\bin\basalt.exe serve --config .\basalt_config.json` (build `e4f1b2f5e7`) |
 | `controls.py` + metrics proxy on port **8766** | Port 8766 is gone; everything is Basalt's native port (`server.port`, e.g. 1235) |
 | `BAPEPPER_HOST` / `BAPEPPER_PORT` / `BAPEPPER_TOKEN` | `BASALT_URL` (an HTTP(S) **origin**, no path) / `BASALT_API_KEY` |
 | `profiles.json` catalog; `GET /profiles` | the tracked root `./basalt_config.json` — one entry per context, unique alias, `models/<file>` paths; `GET /v1/models` |
 | `POST /load`/`POST /unload` with `{"profile": "<alias> / <profile>"}` | `POST /v1/load`/`POST /v1/unload` with `{"model": "<alias>"}` |
 | `./bapepper list --json` printing an `offering` schema | Prints every `GET /v1/models` row as `{id, status, context_length}` |
 | `unload` parks Basalt and **stops the process** | Native unload: the model unloads, **Basalt keeps running**; load it again later |
-| Wrapper auto-appends `--vision dynamic` | Config decides vision; nothing is appended |
+| Wrapper auto-appends `--vision dynamic` | Nothing auto-appends it: the flag goes on the serve line when you want dynamic vision, else the config decides |
 | OpenCode context aliases `<alias>-64k` etc. | Every configured alias is merged as-is, each with its own context — no synthetic siblings; agents retarget only to the selected loaded alias |
 | Filtered, 0.5 s-cached, unauthenticated `GET /metrics` snapshot on 8766 | Basalt's **raw** `GET /metrics` on the server port — `Accept: application/json`, auth if configured; old consumers (HybridEye) need a separate change |
 

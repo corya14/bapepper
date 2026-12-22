@@ -73,8 +73,9 @@ Text smoke tests do not establish vision functionality.
 
 From the configured Mac client, `./bapepper list --json` confirms the offering; use
 `./bapepper unload` then `./bapepper load` to select the AtomicChat profile.
-A confirmed load refreshes the sibling `opencode-hybrid` client picker when configured
-(see below); refreshing the picker alone does **not** switch the server model.
+A confirmed load also offers to update that machine's local OpenCode config (see
+below); the offer never switches the server model — `load --no-refresh` skips it and
+`./bapepper sync` replays it on demand.
 
 ## Test
 
@@ -159,30 +160,49 @@ Safe setup:
    export BAPEPPER_HOST=basalt-host   # optional, default 127.0.0.1
    export BAPEPPER_PORT=8766          # optional, default 8766
    export BAPEPPER_TOKEN='replace-with-the-generated-secret'
-   # export BAPEPPER_HYBRID_DIR=/path/to/opencode-hybrid   # optional; default: the sibling ../opencode-hybrid
    ./bapepper list     # list models/profiles; no prompt or model changes — works loaded or unloaded
    ./bapepper list --json  # machine-readable model offering JSON on stdout only — details in METRICS.md
    ./bapepper unload   # pause Basalt, stop the server, free the box
    ./bapepper load     # menu of "<alias> / <profile>" names; q quits without loading
-   # ./bapepper load --no-refresh   # load only; skip the automatic hybrid refresh below
+   # ./bapepper load --no-refresh   # load only; skip the OpenCode offer below
+   # ./bapepper sync    # offer the OpenCode update for the already loaded model
+   # ./bapepper sync --dry-run   # preview that update without writing anything
    ```
 
-   **Automatic hybrid refresh.** A confirmed load is answered with `message` plus the
-   structured `alias` and `context_length` the server actually loaded — and only after a
-   confirmed `./bapepper load` does the client run the trusted sibling installer:
-   `<same python> -I ../opencode-hybrid/hybrid.py --refresh-loaded ALIAS CONTEXT` (no
-   shell, closed stdin, 60 s timeout), but only when that checkout has a `machine.json`
-   — otherwise it prints a skip notice and the load still stands. `BAPEPPER_HYBRID_DIR`
-   overrides the sibling path; `./bapepper load --no-refresh` opts out entirely.
-   `list`, `unload`, a cancelled pick (`q`) and any failed load never refresh, and
-   nothing reloads or unloads automatically. A failed refresh is a **partial failure**:
-   the model stays loaded, the client exits non-zero and names the cause — fix it, then
-   retry just the installer step from the hybrid checkout
-   (`python3 hybrid.py --refresh-loaded ALIAS CONTEXT`); on the other client machines
-   re-run the installer, and `/reload` in OpenCode if a session still shows the old
-   model. The refresh only edits client configs: the opencode-hybrid installer never
-   deploys anything to this machine, and the box must already run this **upgraded
-   wrapper** — its structured load confirmation is what makes the refresh possible.
+   **Optional OpenCode update.** A confirmed `./bapepper load` is answered with `message`
+   plus the structured `alias` and `context_length` the server actually loaded. The client
+   cross-checks them against the menu pick, and only after that confirmation offers to update
+   **this machine's** OpenCode config — no sibling checkout, no installer, nothing deployed:
+   the client edits the config in place. `./bapepper sync` makes the same offer for the
+   already loaded model at any time. Both commands take `--config-dir`, `--provider` and
+   `--endpoint`; `sync` also takes `--dry-run`.
+
+   - **Config:** `<config dir>/opencode.json` — `--config-dir`, else `$XDG_CONFIG_HOME` or
+     `~/.config`, plus `opencode`. Strict JSON only: no `opencode.jsonc` next to it, no
+     symlinks; a missing file starts a fresh config, and unrelated keys are preserved.
+   - **Provider and endpoint:** `--provider` names the provider (default: the provider whose
+     `baseURL` already matches the endpoint, else `basalt`); `--endpoint` is the inference
+     base URL (default `http://HOST:1235/v1`, `HOST` from `BAPEPPER_HOST`).
+   - **Live verification:** the inference endpoint's unauthenticated `GET /models` must show
+     exactly one offered model `loaded` with an offered context — re-checked after
+     confirmation, before anything is written.
+   - **Agents:** the JSON agents in the config and the markdown agents under `agents/` are
+     listed numbered; enter comma-separated numbers to retarget the selected ones (their
+     other settings and `#variant` suffixes are kept), or `none` for provider-only. A blank
+     answer or EOF at either prompt skips the update.
+   - **Confirm, backup, write:** `Apply OpenCode changes? [y/N]` — after confirming, every
+     file is re-checked against what was reviewed, the originals are copied into a fresh
+     `opencode-backup-*` directory next to the config root, and each file is replaced
+     atomically with rollback. `sync --dry-run` stops at the preview.
+
+   Context aliases (`<alias>-64k` and friends) are created for the **active model only**;
+   the other offered models gain entries when they become active. `load --no-refresh`,
+   `list`, `unload` and a cancelled pick never offer the update, and nothing reloads or
+   unloads automatically. A failed update is a **partial failure**: the model stays loaded,
+   the client exits non-zero and names the cause — fix it, then retry with
+   `./bapepper sync` (or `sync --dry-run` first); other client machines update their own
+   configs the same way. The box must already run this **upgraded wrapper** — its structured
+   load confirmation is what makes the offer possible.
    Details: [METRICS.md](../METRICS.md#lifecycle-controls-opt-in).
 
 Rules of the road:

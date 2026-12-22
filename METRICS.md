@@ -172,8 +172,8 @@ All three require `Authorization: Bearer <BAPEPPER_TOKEN>`. `GET /profiles` carr
 both `POST`s must send `Content-Type: application/json` with a JSON body of 1–4096 bytes.
 Success replies are `{"message": ...}`; failures are `{"error": ...}`. A confirmed
 `POST /load` additionally carries the structured `"alias"` and `"context_length"` of the
-model it loaded, taken from the chosen flattened entry — never parsed from text — so clients
-can refresh the calling client without guessing.
+model it loaded, taken from the chosen flattened entry — never parsed from text — so the
+client can offer its local OpenCode update (below) without guessing.
 
 Semantics:
 
@@ -228,32 +228,53 @@ Semantics:
   them in menu order, then exits — no prompt, and no state change whether the model is loaded
   or unloaded.
 - **`GET /profiles` also carries `offering`** — a whitelisted, machine-readable summary of the
-  catalog for other machines (e.g. the opencode-hybrid installer). One entry per model `alias`;
-  `contexts` are the distinct effective `max-context` values of that entry's profiles (a
-  profile's own value, else the entry `defaults`), ascending:
+  catalog that drives the client's optional OpenCode update (below). One entry per model
+  `alias`; `contexts` are the distinct effective `max-context` values of that entry's profiles
+  (a profile's own value, else the entry `defaults`), ascending:
 
   ```json
   {"version": 1, "models": [{"id": "qwen4-35b-a3b-nvfp4", "contexts": [65536]}]}
   ```
 
-  — exactly what the example entry above yields; the exact schema ships as
-  [`offering.example.json`](https://github.com/corya14/opencode-hybrid/blob/main/offering.example.json)
-  in the sibling opencode-hybrid checkout. Nothing else is carried: no paths, no settings, no profile names.
-  `./bapepper list --json` prints exactly this JSON on stdout only (validated client-side; the
-  token is never printed), and fails with a hint on a legacy server that does not send
-  `offering`.
-- **A confirmed `./bapepper load` auto-refreshes the sibling opencode-hybrid checkout** — only
-  the client that performed the load, and only after the server confirms with `alias` +
-  `context_length`: it runs the trusted sibling as `<same python> -I ../opencode-hybrid/hybrid.py
-  --refresh-loaded ALIAS CONTEXT` (no shell, closed stdin, 60 s timeout) when that checkout has
-  a `machine.json`; `BAPEPPER_HYBRID_DIR` overrides the path and `load --no-refresh` opts out.
-  `list`, `unload`, a cancelled pick and any failed load never refresh, and nothing reloads or
-  unloads automatically. A failed refresh is a partial failure: the model stays loaded, the
-  client exits non-zero — fix the cause, then retry just `hybrid.py --refresh-loaded ALIAS
-  CONTEXT`. On the other client machines re-run the installer; `/reload` in OpenCode if stale.
-  The refresh only edits client configs: nothing is deployed to this machine by the
-  opencode-hybrid installer, and the upgraded wrapper (this repo) is what supplies the load
-  confirmation the refresh needs.
+  — exactly what the example entry above yields, and nothing else is carried: no paths, no
+  settings, no profile names. `./bapepper list --json` prints exactly this JSON on stdout
+  only (validated client-side against this schema; the token is never printed), and fails
+  with a hint on a legacy server that does not send `offering`.
+- **A confirmed `./bapepper load` offers an optional OpenCode update** — the client edits its
+  **own machine's** OpenCode config in place: no sibling checkout, no installer, nothing
+  deployed. Only after the server confirms with the structured `alias` + `context_length`
+  (cross-checked against the menu pick) does the offer appear; `./bapepper sync` makes the
+  same offer for the already loaded model at any time. Both take `--config-dir`,
+  `--provider` and `--endpoint`; `sync` also takes `--dry-run`:
+
+  - **Config:** `<config dir>/opencode.json` — `--config-dir`, else `$XDG_CONFIG_HOME` or
+    `~/.config`, plus `opencode`. Strict JSON only: no `opencode.jsonc` next to it, no
+    symlinks; a missing file starts a fresh config, unrelated keys are preserved, and a file
+    that changed during selection fails closed before any write ("Retry sync").
+  - **Provider and endpoint:** `--provider` names the provider (default: the provider whose
+    `baseURL` already matches the endpoint — several matches must be resolved with
+    `--provider` — else `basalt`); `--endpoint` is the inference base URL (default
+    `http://HOST:1235/v1`, `HOST` from `BAPEPPER_HOST`).
+  - **Live verification:** unauthenticated `GET <endpoint>/models` must return exactly one
+    `loaded` row from the offering whose context is offered — `sync` checks it before
+    prompting, and both paths re-check after confirmation, before anything is written.
+  - **Agents:** the JSON agents in the config and the markdown agents under `agents/` are
+    offered numbered; comma-separated numbers retarget the selected agents (keeping their
+    other settings and `#variant` suffixes), `none` means provider-only. Blank or EOF at a
+    prompt skips the update.
+  - **Confirm and write:** after `Apply OpenCode changes? [y/N]`, the originals are backed up
+    to a fresh `opencode-backup-*` directory next to the config root and each file is
+    replaced atomically with rollback. `sync --dry-run` previews without writing; an
+    unchanged config answers "Already up to date."
+  - **Context aliases** (`<alias>-64k` etc., from `<context // 1024>k`) are created for the
+    **active model only** — other offered models gain entries when they become active.
+
+  `load --no-refresh`, `list`, `unload`, a cancelled pick and a failed load never offer the
+  update, and nothing reloads or unloads automatically. A failed update is a partial failure:
+  the model stays loaded and the client exits non-zero naming the cause — fix it and retry
+  with `./bapepper sync`; other client machines update their own configs the same way. The
+  update only edits client configs, and the upgraded wrapper (this repo) is what supplies the
+  load confirmation the offer is built from.
 - **Profiles are read once at startup** — editing `profiles.json` needs a wrapper restart.
 - **Unload is two steps:** first Basalt's own `/pause` with `{"unload": true}`; only once Basalt
   confirms `unloaded` (or `not loaded`) does the wrapper stop the process tree **it** started (on

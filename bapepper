@@ -6,18 +6,15 @@ Usage:
   ./bapepper list --json   print the model offering JSON on stdout only
   ./bapepper load     list profiles, pick one, ask the server to load it
   ./bapepper unload   ask the server to unload the current model
+  ./bapepper sync     offer OpenCode changes for the already loaded model
 
 Configuration comes from the environment:
   BAPEPPER_HOST        server host          (default 127.0.0.1)
   BAPEPPER_PORT        server port          (default 8766)
   BAPEPPER_TOKEN       bearer token         (required; never printed)
-  BAPEPPER_HYBRID_DIR  sibling hybrid checkout directory (optional)
 
-After a confirmed load, "load" tells the trusted sibling ../opencode-hybrid/
-hybrid.py to refresh local bindings (--refresh-loaded ALIAS CONTEXT) when that
-checkout has a machine.json; otherwise the refresh is skipped. "load
---no-refresh" opts out entirely. A failed refresh is a partial failure: the
-model stays loaded and nothing unloads or reloads automatically.
+After a confirmed load, offer to update the local OpenCode provider and
+selected agents. --no-refresh opts out. Never reload or unload on failure.
 
 The server speaks JSON: GET /profiles -> {"profiles": [...], "loaded": bool,
 "offering": {"version": 1, "models": [{"id": "<alias>", "contexts": [<tokens>]}]}},
@@ -30,7 +27,6 @@ import argparse
 import json
 import os
 import socket
-import subprocess
 import sys
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -38,7 +34,6 @@ from pathlib import Path
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 TIMEOUT_SECONDS = 180
-HYBRID_TIMEOUT_SECONDS = 60
 
 
 class BapepperError(Exception):
@@ -141,19 +136,6 @@ def refresh_problem(name, reason):
     )
 
 
-def hybrid_dir():
-    """Trusted sibling checkout: BAPEPPER_HYBRID_DIR, else next to this repo."""
-    override = os.environ.get("BAPEPPER_HYBRID_DIR")
-    if override is None:
-        return Path(__file__).resolve().parent.parent / "opencode-hybrid"
-    if not override.strip():
-        raise BapepperError("BAPEPPER_HYBRID_DIR is set but empty")
-    path = Path(override)
-    if not path.is_dir():
-        raise BapepperError(f"BAPEPPER_HYBRID_DIR is not an existing directory ({override!r})")
-    return path
-
-
 def load_metadata(result, name):
     """Structured metadata only, cross-checked against the chosen profile."""
     alias = result.get("alias")
@@ -162,43 +144,30 @@ def load_metadata(result, name):
             or context_length <= 0):
         raise refresh_problem(
             name, "the server sent no load metadata matching the chosen profile, "
-                  "so the hybrid refresh cannot run.")
+                  "so the OpenCode update cannot run.")
     return alias, context_length
 
 
-def refresh_hybrid(result, name):
-    """Adopt a confirmed load in the sibling hybrid checkout, or explain why not."""
-    alias, context_length = load_metadata(result, name)
+def update_opencode(host, data, args, expected=None):
+    # Also support invocation via python -I, which omits the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        directory = hybrid_dir()
-    except BapepperError as exc:
-        raise refresh_problem(name, f"{exc}; the hybrid refresh cannot run.") from None
-    if not (directory / "machine.json").is_file():
-        print(f"[bapepper] Hybrid refresh skipped: no machine.json in {directory}.")
-        return
-    argv = [sys.executable, "-I", str(directory / "hybrid.py"),
-            "--refresh-loaded", alias, str(context_length)]
-    try:
-        # No shell, closed stdin, inherited environment, one bounded attempt.
-        completed = subprocess.run(argv, stdin=subprocess.DEVNULL,
-                                   timeout=HYBRID_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        raise refresh_problem(name, "the hybrid refresh timed out "
-                                    f"after {HYBRID_TIMEOUT_SECONDS} seconds.") from None
-    except OSError as exc:
-        raise refresh_problem(name, f"the hybrid refresh could not start "
-                                    f"({exc.strerror or exc}).") from None
-    if completed.returncode != 0:
-        raise refresh_problem(name, f"the hybrid refresh failed "
-                                    f"(exit {completed.returncode}).")
+        from opencode_models import sync
+        sync(host, clean_offering(data), args, expected)
+    except (ImportError, OSError, HTTPException, AttributeError, KeyError, TypeError) as exc:
+        raise BapepperError(f"OpenCode update failed ({type(exc).__name__}).") from None
+    except ValueError as exc:
+        raise BapepperError(f"OpenCode update failed: {exc}") from None
+    finally:
+        sys.path.pop(0)
 
 
-def command_profiles(host, port, token, *, list_only, refresh=True):
+def command_profiles(host, port, token, args):
     data = request(host, port, token, "GET", "/profiles")
     profiles = data.get("profiles")
     if not isinstance(profiles, list) or not all(isinstance(name, str) for name in profiles):
         raise BapepperError("Server sent a malformed profile list.")
-    if list_only:
+    if args.command == "list":
         if profiles:
             show_profiles(profiles)
         else:
@@ -214,8 +183,12 @@ def command_profiles(host, port, token, *, list_only, refresh=True):
         return 0
     result = request(host, port, token, "POST", "/load", {"profile": name})
     show_result(result)
-    if refresh:
-        refresh_hybrid(result, name)
+    if args.refresh:
+        expected = load_metadata(result, name)
+        try:
+            update_opencode(host, data, args, expected)
+        except BapepperError as exc:
+            raise refresh_problem(name, f"{exc} Retry with 'bapepper sync'.") from None
     return 0
 
 
@@ -265,8 +238,7 @@ def main():
         description="List, load or unload Basalt profiles through the bapepper server.",
         epilog=(
             "Environment: BAPEPPER_HOST (default 127.0.0.1), "
-            "BAPEPPER_PORT (default 8766), BAPEPPER_TOKEN (required), "
-            "BAPEPPER_HYBRID_DIR (optional sibling hybrid checkout)."
+            "BAPEPPER_PORT (default 8766), BAPEPPER_TOKEN (required)."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -275,7 +247,13 @@ def main():
                          help="print the model offering JSON on stdout only")
     loading = commands.add_parser("load", help="Pick a profile from a menu and load it")
     loading.add_argument("--no-refresh", dest="refresh", action="store_false", default=True,
-                         help="load only; do not refresh the sibling hybrid checkout")
+                         help="load only; skip OpenCode")
+    syncing = commands.add_parser("sync", help="Update OpenCode without changing the loaded profile")
+    syncing.add_argument("--dry-run", action="store_true")
+    for cmd in (loading, syncing):
+        cmd.add_argument("--config-dir", type=Path)
+        cmd.add_argument("--provider", help="OpenCode provider ID (default: matching endpoint or basalt)")
+        cmd.add_argument("--endpoint", help="Inference base URL (default: http://HOST:1235/v1)")
     commands.add_parser("unload", help="Unload the currently loaded model")
     args = parser.parse_args()
     try:
@@ -284,8 +262,10 @@ def main():
             return command_unload(host, port, token)
         if args.command == "list" and args.json_output:
             return command_list_json(host, port, token)
-        return command_profiles(host, port, token, list_only=args.command == "list",
-                                refresh=getattr(args, "refresh", True))
+        if args.command == "sync":
+            update_opencode(host, request(host, port, token, "GET", "/profiles"), args)
+            return 0
+        return command_profiles(host, port, token, args)
     except BapepperError as exc:
         print(f"bapepper: {exc}", file=sys.stderr)
         return 1

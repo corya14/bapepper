@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,14 +15,6 @@ from run_basalt import MetricsServer, main
 
 HERE = Path(__file__).resolve().parent
 TOKEN = "test-only-not-a-real-token"
-FAKE_HYBRID = '''\
-import json, os, sys
-with open(os.environ["FAKE_REFRESH_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"argv": sys.argv, "executable": sys.executable,
-                         "stdin": sys.stdin.read(),
-                         "env_marker": os.environ.get("FAKE_REFRESH_ENV")}) + "\\n")
-sys.exit(int(os.environ.get("FAKE_REFRESH_EXIT", "0")))
-'''
 
 
 class ControlsTest(unittest.TestCase):
@@ -34,11 +25,12 @@ class ControlsTest(unittest.TestCase):
         self.root.mkdir()
         self.models = self.root.parent / "models"
         self.models.mkdir()
-        # Isolate every hybrid refresh: tests point BAPEPPER_HYBRID_DIR at a
-        # temporary checkout and never touch the real sibling repo or configs.
-        self.hybrid = Path(temp.name) / "hybrid"
-        self.hybrid.mkdir()
-        self.fake_log = Path(temp.name) / "fake-refresh.log"
+        # Isolate every client run: the OpenCode selection prompt and its
+        # config edits live inside this temporary XDG_CONFIG_HOME, never the
+        # real machine config. No test needs a sibling checkout or live
+        # inference; only the launch boundary and the load reply are mocked.
+        self.xdg = Path(temp.name) / "xdg"
+        self.xdg.mkdir()
         self.config = self.root / "basalt_config.json"
         self.base = {"version": 2, "server": {"host": "127.0.0.1", "port": 1235},
                      "models": [{"alias": "original", "model": "model.basalt", "max-context": 106496, "gpu": 7}]}
@@ -63,43 +55,23 @@ class ControlsTest(unittest.TestCase):
             c.close()
 
     def base_env(self):
-        # Every run is isolated: the hybrid refresh points at the temporary
-        # checkout and the fake script markers, never the real environment.
+        # Every run is isolated: the client reads and writes the OpenCode
+        # selection config only inside the temporary XDG_CONFIG_HOME, never
+        # the real machine config.
         return {**os.environ, "BAPEPPER_HOST": "127.0.0.1",
                 "BAPEPPER_PORT": str(self.server.server_port), "BAPEPPER_TOKEN": TOKEN,
-                "BAPEPPER_HYBRID_DIR": str(self.hybrid),
-                "FAKE_REFRESH_LOG": str(self.fake_log),
-                "FAKE_REFRESH_ENV": "inherited-by-subprocess",
-                "FAKE_REFRESH_EXIT": "0"}
+                "XDG_CONFIG_HOME": str(self.xdg)}
 
     def client(self, command, text=""):
         argv = [command] if isinstance(command, str) else list(command)
         return subprocess.run([sys.executable, str(HERE / "bapepper"), *argv], input=text,
                               text=True, capture_output=True, timeout=30, env=self.base_env())
 
-    def hybrid_command(self, text="", command=("load",)):
-        """Same CLI, but a copy living in a temporary repo so the default
-        sibling path is also inside the temp tree (never the real checkout)."""
-        repo = self.root.parent / "client-repo"
-        repo.mkdir(exist_ok=True)
-        script = repo / "bapepper"
-        shutil.copyfile(HERE / "bapepper", script)
-        env = self.base_env()
-        env.pop("BAPEPPER_HYBRID_DIR")
-        return subprocess.run([sys.executable, str(script), *command], input=text,
-                              text=True, capture_output=True, timeout=30, env=env)
-
-    def prepare_hybrid(self):
-        """A temporary checkout with a fake trusted script and machine.json."""
-        script = self.hybrid / "hybrid.py"
-        script.write_text(FAKE_HYBRID, encoding="utf-8")
-        (self.hybrid / "machine.json").write_text("{}")
-
-    def fake_refresh_calls(self):
-        if not self.fake_log.exists():
+    def config_files(self):
+        """Every file under the isolated XDG_CONFIG_HOME; [] while untouched."""
+        if not self.xdg.exists():
             return []
-        return [json.loads(line) for line in
-                self.fake_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return sorted(p.relative_to(self.xdg).as_posix() for p in self.xdg.rglob("*") if p.is_file())
 
     def loaded_load(self, name, **metadata):
         reply = {"message": f"Loaded {name}.", "alias": name.split(" / ", 1)[0],
@@ -285,9 +257,10 @@ class ControlsTest(unittest.TestCase):
             result = self.client("load", "3\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("132k", result.stdout)
-        # Isolated temp hybrid dir has no machine.json: refresh skips, exit 0.
-        self.assertIn("Hybrid refresh skipped", result.stdout)
-        self.assertFalse(self.fake_log.exists())
+        # Confirmed load, then the OpenCode selection prompt meets EOF: the
+        # update is skipped, exit 0, and nothing is written under XDG.
+        self.assertIn("OpenCode update skipped", result.stdout)
+        self.assertEqual(self.config_files(), [])
         runtime = json.loads((self.root / "basalt_config.bapepper.json").read_text())
         self.assertEqual(runtime["server"], self.base["server"])
         self.assertEqual(runtime["models"], [{"model": "../models/Qwen4-35B-A3B-NVFP4.basalt",
@@ -310,120 +283,49 @@ class ControlsTest(unittest.TestCase):
                                  "alias": "qwen4-35b-a3b-nvfp4", "context_length": 65536})
         self.assertEqual(set(reply), {"message", "alias", "context_length"})
 
-    def test_load_refresh_success_argv_and_env(self):
-        self.prepare_hybrid()
-        name = "qwen4-35b-a3b-nvfp4 / 132k"
-        with self.loaded_load(name):
-            result = self.client("load", "3\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"Loaded {name}.", result.stdout)
-        calls = self.fake_refresh_calls()
-        self.assertEqual(len(calls), 1)
-        call = calls[0]
-        # Exact argv contract: python -I <hybrid.py> --refresh-loaded ALIAS CONTEXT
-        self.assertEqual(call["argv"], [str(self.hybrid / "hybrid.py"), "--refresh-loaded",
-                                        "qwen4-35b-a3b-nvfp4", "135168"])
-        self.assertEqual(call["executable"], sys.executable)
-        # Closed stdin (DEVNULL) and inherited environment.
-        self.assertEqual(call["stdin"], "")
-        self.assertEqual(call["env_marker"], "inherited-by-subprocess")
+    def test_load_opencode_selection_cancelled_by_blank_or_eof(self):
+        # A confirmed load with good metadata asks for the OpenCode selection
+        # automatically; a blank answer or EOF cancels every config change:
+        # exit 0, the skip notice, and nothing written under XDG_CONFIG_HOME.
+        name = "qwen4-35b-a3b-nvfp4 / 64k"
+        for why, text in (("blank", "1\n\n"), ("eof", "1\n")):
+            with self.subTest(answer=why), self.loaded_load(name):
+                result = self.client("load", text)
+                self.assertEqual(result.returncode, 0, f"{why}: {result.stderr}")
+                self.assertIn(f"Loaded {name}.", result.stdout)
+                self.assertIn("OpenCode update skipped", result.stdout)
+                # The question follows the confirmed load, never precedes it.
+                self.assertLess(result.stdout.index("Loaded"),
+                                result.stdout.index("OpenCode update skipped"))
+                self.assertEqual(self.config_files(), [])
 
-    def test_load_refresh_skipped_without_machine_json(self):
-        # Default repo path: a copied client in a temp tree whose sibling
-        # checkout does not exist skips cleanly; never touches the real repo.
+    def test_load_no_refresh_bypasses_entirely(self):
+        # --no-refresh bypasses the metadata check, the selection prompt and
+        # the config edits entirely: no question, no skip notice, no writes.
         name = "qwen4-35b-a3b-nvfp4 / 64k"
         with self.loaded_load(name):
-            result = self.hybrid_command("1\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"Loaded {name}.", result.stdout)
-        self.assertIn("Hybrid refresh skipped", result.stdout)
-        self.assertFalse(self.fake_log.exists())
-        # An existing default-path checkout without machine.json also skips.
-        sibling = self.root.parent / "opencode-hybrid"
-        sibling.mkdir()
-        with self.loaded_load(name):
-            result = self.hybrid_command("1\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Hybrid refresh skipped", result.stdout)
-        self.assertFalse(self.fake_log.exists())
-
-    def test_load_refresh_explicit_dir_missing_is_error(self):
-        # An explicitly set BAPEPPER_HYBRID_DIR that does not exist is an
-        # error, and the partial-failure message states loaded and no auto actions.
-        env = self.base_env()
-        env["BAPEPPER_HYBRID_DIR"] = str(self.root.parent / "no-such-checkout")
-        with self.loaded_load("qwen4-35b-a3b-nvfp4 / 64k"):
-            result = subprocess.run([sys.executable, str(HERE / "bapepper"), "load"],
-                                    input="1\n", text=True, capture_output=True,
-                                    timeout=30, env=env)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("Loaded qwen4-35b-a3b-nvfp4 / 64k.", result.stdout)
-        self.assertIn("BAPEPPER_HYBRID_DIR", result.stderr)
-        self.assertIn("no automatic unload or reload", result.stderr)
-        self.assertFalse(self.fake_log.exists())
-
-    def test_load_refresh_script_failure_is_partial(self):
-        self.prepare_hybrid()
-        env = self.base_env()
-        env["FAKE_REFRESH_EXIT"] = "7"
-        with self.loaded_load("qwen4-35b-a3b-nvfp4 / 64k"):
-            result = subprocess.run([sys.executable, str(HERE / "bapepper"), "load"],
-                                    input="1\n", text=True, capture_output=True,
-                                    timeout=30, env=env)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("Loaded qwen4-35b-a3b-nvfp4 / 64k.", result.stdout)
-        self.assertIn("refresh failed", result.stderr)
-        self.assertIn("Basalt stays loaded", result.stderr)
-        self.assertIn("no automatic unload or reload", result.stderr)
-        self.assertEqual(len(self.fake_refresh_calls()), 1)
-
-    def test_load_refresh_no_refresh_opts_out(self):
-        # --no-refresh bypasses metadata checks, dir resolution and the script.
-        self.prepare_hybrid()
-        with self.loaded_load("qwen4-35b-a3b-nvfp4 / 64k"):
             result = self.client(["load", "--no-refresh"], "1\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Loaded qwen4-35b-a3b-nvfp4 / 64k.", result.stdout)
-        self.assertNotIn("Hybrid refresh skipped", result.stdout)
-        self.assertFalse(self.fake_log.exists())
-        # Even a broken explicit override is irrelevant when opting out.
+        self.assertIn(f"Loaded {name}.", result.stdout)
+        self.assertNotIn("OpenCode update skipped", result.stdout)
+        self.assertEqual(self.config_files(), [])
+        # Even wrong metadata and a missing XDG_CONFIG_HOME directory are
+        # irrelevant when opting out.
         env = self.base_env()
-        env["BAPEPPER_HYBRID_DIR"] = str(self.root.parent / "no-such-checkout")
-        with self.loaded_load("qwen4-35b-a3b-nvfp4 / 64k"):
+        env["XDG_CONFIG_HOME"] = str(self.root.parent / "no-such-xdg")
+        with self.loaded_load(name, alias="other", context_length=0):
             result = subprocess.run([sys.executable, str(HERE / "bapepper"),
                                      "load", "--no-refresh"], input="1\n", text=True,
                                     capture_output=True, timeout=30, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.fake_log.exists())
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"Loaded {name}.", result.stdout)
+        self.assertFalse((self.root.parent / "no-such-xdg").exists())
 
-    def test_load_cancellation_never_refreshes(self):
-        self.prepare_hybrid()
-        for text in ("q\n", ""):
-            with self.subTest(text=text):
-                result = self.client("load", text)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("Cancelled; nothing loaded.", result.stdout)
-                self.assertFalse(self.fake_log.exists())
-
-    def test_load_failed_never_refreshes(self):
-        self.prepare_hybrid()
-        # Capture the real bound method before patching. Only /load fails, so
-        # the profile listing still works; a blanket mock failed /profiles
-        # first and passed without ever exercising the load failure.
-        original = self.control.command
-        def command(path, data):
-            if path == "/load":
-                raise ControlError(409, "Basalt is already running. Unload first.")
-            return original(path, data)
-        with patch.object(self.control, "command", side_effect=command):
-            result = self.client("load", "1\n")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("Server error", result.stderr)
-        self.assertNotIn("Loaded", result.stdout)
-        self.assertFalse(self.fake_log.exists())
-
-    def test_load_refresh_bad_metadata_never_refreshes(self):
-        self.prepare_hybrid()
+    def test_load_metadata_problem_is_partial_failure(self):
+        # A confirmed load whose reply carries no metadata matching the chosen
+        # profile cannot ask for the OpenCode selection: partial failure, exit
+        # 1, the message names both facts, and nothing is written under
+        # XDG_CONFIG_HOME.
         name = "qwen4-35b-a3b-nvfp4 / 64k"
         bad = [
             ("missing-metadata", {"alias": None, "context_length": None}),
@@ -440,8 +342,36 @@ class ControlsTest(unittest.TestCase):
                 result = self.client("load", "1\n")
                 self.assertEqual(result.returncode, 1, f"{why}: {result.stdout}")
                 self.assertIn("Loaded", result.stdout)
+                self.assertIn("Basalt stays loaded", result.stderr)
                 self.assertIn("no automatic unload or reload", result.stderr)
-        self.assertFalse(self.fake_log.exists())
+        self.assertEqual(self.config_files(), [])
+
+    def test_load_cancellation_never_refreshes(self):
+        # A cancelled menu pick never confirms a load: no question, no writes.
+        for text in ("q\n", ""):
+            with self.subTest(text=text):
+                result = self.client("load", text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Cancelled; nothing loaded.", result.stdout)
+                self.assertNotIn("OpenCode", result.stdout)
+                self.assertEqual(self.config_files(), [])
+
+    def test_load_failed_never_refreshes(self):
+        # Capture the real bound method before patching. Only /load fails, so
+        # the profile listing still works; a blanket mock failed /profiles
+        # first and passed without ever exercising the load failure.
+        original = self.control.command
+        def command(path, data):
+            if path == "/load":
+                raise ControlError(409, "Basalt is already running. Unload first.")
+            return original(path, data)
+        with patch.object(self.control, "command", side_effect=command):
+            result = self.client("load", "1\n")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Server error", result.stderr)
+        self.assertNotIn("Loaded", result.stdout)
+        self.assertNotIn("OpenCode", result.stdout)
+        self.assertEqual(self.config_files(), [])
 
     def test_unload_guards(self):
         self.control.child = Mock()

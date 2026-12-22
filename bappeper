@@ -76,7 +76,7 @@ def select(models, command, name):
                if command == "load" or row["status"]["value"] == "loaded"]
     if name is not None:
         if name not in choices:
-            raise ValueError("Model not available for this action. Check './bapepper list'.")
+            raise ValueError("Model not available for this action. Check './bappeper list'.")
         return name
     if not choices:
         raise ValueError("No configured models." if command == "load" else "No loaded models.")
@@ -138,7 +138,7 @@ def run(args):
     except (OSError, HTTPException, ValueError, ImportError) as exc:
         if args.command == "load":
             raise ValueError(f"Load succeeded but OpenCode sync failed: {exc} "
-                             "Retry with './bapepper sync'; no unload was attempted.") from None
+                             "Retry with './bappeper sync'; no unload was attempted.") from None
         raise
 
 
@@ -178,7 +178,7 @@ def main():
     try:
         run(parser.parse_args())
     except (OSError, HTTPException, ValueError, ImportError) as exc:
-        print(f"bapepper: {exc}", file=sys.stderr)
+        print(f"bappeper: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

@@ -1,7 +1,7 @@
 # Basalt metrics — native `GET /metrics`
 
 Basalt now serves its **own** metrics on its inference port. The old wrapper port **8766**, its
-cached/filtered snapshot and its lifecycle controls are gone — `bapepper` is a client-only repo
+cached/filtered snapshot and its lifecycle controls are gone — `bappeper` is a client-only repo
 against Basalt's native API (setup: [.github/README.md](.github/README.md)).
 
 ## Endpoint
@@ -16,7 +16,7 @@ Accept: application/json
   tunnel (`ssh -L 1235:127.0.0.1:1235 basalt-host`) or bind the LAN behind a firewall.
 - **Send `Accept: application/json`.**
 - **Authenticated when Basalt runs with its own `--api-key`** — separate from any OpenCode
-  credentials; the same value goes into `BASALT_API_KEY` for the `bapepper` client:
+  credentials; the same value goes into `BASALT_API_KEY` for the `bappeper` client:
 
   ```sh
   curl -H 'Accept: application/json' http://127.0.0.1:1235/metrics
@@ -59,7 +59,7 @@ From the same port by default (unless a separate web-port is configured), Basalt
   no `503` re-serving layer.
 - **Old consumers:** anything still pointed at the wrapper's `http://…:8766/metrics` snapshot
   (e.g. **HybridEye**) needs a **separate change** to read the native endpoint and the new field
-  paths below. bapepper does not re-serve the old shape.
+  paths below. bappeper does not re-serve the old shape.
 
 ## Migration from the wrapper snapshot
 
@@ -78,5 +78,5 @@ Old wrapper body → native field path:
 Gone with the wrapper: the fixed `503 {"state":"unavailable",…}` liveness body, the synthetic
 `state: "unloaded"` snapshot while a model was intentionally unloaded, the 0.5 s poll cache, and
 the `BAPEPPER_TOKEN`-protected `/profiles`, `/load`, `/unload` endpoints — those are now Basalt's
-native `/v1/models`, `/v1/load`, `/v1/unload`, wrapped by the [`./bapepper`](.github/README.md)
+native `/v1/models`, `/v1/load`, `/v1/unload`, wrapped by the [`./bappeper`](.github/README.md)
 CLI.

@@ -1,7 +1,7 @@
 """Retarget OpenCode agent model pins from one prompt.
 
 The operator proposes a provider/model[#variant] ID (for example the alias a
-bapepper load just confirmed). select_agents() discovers every agent, prints
+bappeper load just confirmed). select_agents() discovers every agent, prints
 a numbered menu, prompts for comma-separated numbers, validates everything
 up front and returns the plan -- nothing is written here:
 

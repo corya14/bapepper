@@ -4,23 +4,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 
 
 class ClientTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.config = self.root / "opencode" / "opencode.json"
         self.calls = []
         self.rows = [{"id": "one", "status": {"value": "loaded"}, "context_length": 65536},
                      {"id": "two", "status": {"value": "unloaded"}, "context_length": 131072}]
         self.failure = None
         self.reply_model = None
-        self.drift = None
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -34,8 +28,6 @@ class ClientTests(unittest.TestCase):
                     self.send_error(test.failure)
                     return
                 if self.path == "/v1/models":
-                    if test.drift is not None and len(test.calls) > 1:
-                        test.rows[test.drift]["context_length"] *= 2
                     result = {"data": test.rows}
                 elif self.path in ("/v1/load", "/v1/unload"):
                     row = next(r for r in test.rows if r["id"] == body["model"])
@@ -56,9 +48,8 @@ class ClientTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.shutdown)
-        self.url = f"http://127.0.0.1:{server.server_port}"
-        self.env = dict(os.environ, BASALT_URL=self.url, BASALT_API_KEY="test-secret",
-                        XDG_CONFIG_HOME=str(self.root))
+        self.env = dict(os.environ, BASALT_URL=f"http://127.0.0.1:{server.server_port}",
+                        BASALT_API_KEY="test-secret")
 
     def cli(self, *args, answers="", success=True):
         result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("bapepper")), *args],
@@ -75,7 +66,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(rows[1], {"id": "two", "status": "unloaded", "context_length": 131072})
         self.assertEqual(self.calls, [("GET", "/v1/models", None, None)])
 
-    def test_root_catalog_list_and_idle_sync(self):
+    def test_list_configured_models_when_idle(self):
         config = json.loads(Path(__file__).with_name("basalt_config.json").read_bytes())
         packs = {"models/Qwen4-35B-A3B-NVFP4.basalt",
                  "models/AtomicChat-Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt"}
@@ -85,24 +76,10 @@ class ClientTests(unittest.TestCase):
                       "status": {"value": "unloaded"}} for m in config["models"]]
         self.assertEqual([line.split() for line in self.cli("list").stdout.splitlines()],
                          [[r["id"], "unloaded", str(r["context_length"])] for r in self.rows])
-        self.cli("sync", "--dry-run")
-        self.assertFalse(self.config.exists())
-        self.cli("sync", answers="y\n")
-        models = json.loads(self.config.read_bytes())["providers"]["basalt"]["models"]
-        self.assertEqual({k: v["limit"]["context"] for k, v in models.items()},
-                         {r["id"]: r["context_length"] for r in self.rows})
-        self.assertTrue(all(call[0] == "GET" for call in self.calls))
 
-    def test_load_sync_unload(self):
-        self.cli("load", answers="2\nnone\ny\n")
-        text = self.config.read_text()
-        self.assertNotIn("test-secret", text)
-        provider = json.loads(text)["providers"]["basalt"]
-        self.assertEqual(provider["settings"]["baseURL"], self.url + "/v1")
-        self.assertEqual(list(provider["models"]), ["one", "two"])
-        self.assertEqual(provider["models"]["two"]["limit"]["context"], 131072)
-        self.cli("sync", "two", "--dry-run", answers="none\n")
-        self.cli("unload", "two")
+    def test_interactive_load_and_unload(self):
+        self.assertIn("two: loaded", self.cli("load", answers="2\n").stdout)
+        self.assertEqual(self.cli("unload", "two").stdout, "two: unloaded\n")
         self.assertTrue(all(call[3] == "Bearer test-secret" for call in self.calls))
         self.assertEqual([(path, body) for method, path, body, _ in self.calls if method == "POST"],
                          [("/v1/load", {"model": "two"}), ("/v1/unload", {"model": "two"})])
@@ -115,23 +92,16 @@ class ClientTests(unittest.TestCase):
         self.cli("load", "one", success=False)
         self.assertTrue(all(call[0] == "GET" for call in self.calls))
 
-    def test_no_refresh(self):
-        self.cli("load", "two", "--no-refresh")
-        self.assertEqual([c[1] for c in self.calls], ["/v1/models", "/v1/load"])
-        self.assertFalse(self.config.exists())
-
-    def test_failed_sync_does_not_undo_load(self):
+    def test_load_ends_at_confirmation_without_context_length(self):
         self.rows[1]["context_length"] = None
-        result = self.cli("load", "two", success=False)
-        self.assertIn("Load succeeded", result.stderr)
-        self.assertEqual([c[1] for c in self.calls], ["/v1/models", "/v1/load", "/v1/models"])
-        self.assertFalse(self.config.exists())
-
-    def test_wrong_confirmation_does_not_refresh(self):
-        self.reply_model = "one"
-        self.cli("load", "two", success=False)
+        self.assertEqual(self.cli("load", "two").stdout, "two: loaded\n")
         self.assertEqual([c[1] for c in self.calls], ["/v1/models", "/v1/load"])
-        self.assertFalse(self.config.exists())
+
+    def test_load_requires_matching_confirmation(self):
+        self.reply_model = "one"
+        result = self.cli("load", "two", success=False)
+        self.assertIn("did not confirm load", result.stderr)
+        self.assertEqual([c[1] for c in self.calls], ["/v1/models", "/v1/load"])
 
     def test_unload_requires_matching_confirmation(self):
         self.reply_model = "two"
@@ -144,15 +114,6 @@ class ClientTests(unittest.TestCase):
             self.rows[1]["context_length"] = bad
             self.cli("load", "two", success=False)
         self.assertTrue(all(call[0] == "GET" for call in self.calls))
-
-    def test_recheck_before_write(self):
-        for index in (0, 1):
-            with self.subTest(changed=self.rows[index]["id"]):
-                self.calls.clear()
-                self.drift = index
-                self.cli("sync", answers="none\ny\n", success=False)
-                self.assertFalse(self.config.exists())
-                self.assertEqual([c[1] for c in self.calls], ["/v1/models"] * 2)
 
     def test_auth_failure_and_redirect_not_retried(self):
         for status in (401, 302):

@@ -14,12 +14,12 @@ Existing local setup: the **untracked** nested `basalt_config.bapepper.json` ser
 `--vision dynamic` is passed explicitly because this local config omits it. Distinct from the
 tracked six-alias root config of [Setup](#setup); upgrade/rollback guide: [BASALT_UPGRADE.md](../BASALT_UPGRADE.md).
 
-bapepper is now a **client-only** repo for a [Basalt](https://github.com/jesdga95/basalt) inference
-server. The old `run_basalt.py` wrapper is gone: Basalt 0.10.0 (build `e4f1b2f5e7`) is launched
-**separately** on the Windows box, and `bapepper` talks to Basalt's **native** API directly —
-`GET /v1/models`, `POST /v1/load`, `POST /v1/unload` — to list configured models, load and unload
-them, and optionally merge the whole catalog into **this machine's** OpenCode config, retargeting
-agents to the loaded model. Python **standard library only**: nothing to `pip install`.
+bapepper is a **Basalt companion** — a client-only repo, and a simple client for a **running**
+[Basalt](https://github.com/jesdga95/basalt) inference server. The old `run_basalt.py` wrapper is
+gone: Basalt 0.10.0 (build `e4f1b2f5e7`) is launched **separately** on the Windows box, and
+`bapepper` talks to Basalt's **native** API directly — `GET /v1/models`, `POST /v1/load`,
+`POST /v1/unload` — to list configured models, load and unload them. Python **standard library
+only**: nothing to `pip install`.
 
 Coming from the wrapper version? See [Migration](#migration-from-the-wrapper-version-breaking).
 
@@ -115,7 +115,8 @@ client or the tests depends on it.
 ## Client (Mac / LAN)
 
 The client machine needs only Python 3.10+ and this repo. `./bapepper` (prefix with `python3` if
-the executable bit is not set) talks to the server's native API:
+the executable bit is not set) is a simple client for the running server; it talks to Basalt's
+native API:
 
 ```sh
 export BASALT_URL='http://basalt-host:1235'   # optional; an HTTP(S) origin, default http://127.0.0.1:1235
@@ -123,43 +124,21 @@ export BASALT_API_KEY='replace-with-your-key' # optional; only when Basalt runs 
 ./bapepper list             # every /v1/models row: id, status, context; --json for machine-readable
 ./bapepper load             # menu of configured aliases; q quits without loading
 ./bapepper load qwen4-35b-a3b-nvfp4-64k
-# ./bapepper load qwen4-35b-a3b-nvfp4-64k --no-refresh   # load only; skip the offer
-./bapepper sync             # offer the whole catalog to OpenCode; --dry-run previews
-./bapepper sync qwen4-35b-a3b-nvfp4-64k --dry-run
 ./bapepper unload           # native unload: frees the model, Basalt keeps running
 # ./bapepper unload qwen4-35b-a3b-nvfp4-64k
 ```
 
-Any model argument is the exact configured `alias` (or an interactive menu picks one). A named
-`sync` target must be loaded; `sync` with no argument takes the only loaded model as the agent
-target, and with **nothing loaded it is provider-only** — no agent prompt. `--config-dir` and
-`--provider` are accepted by `load` and `sync`. Errors point at the likely cause: `401` (check
-`BASALT_API_KEY`), `403`, `409` (model busy). A load that succeeds but fails its OpenCode sync
-leaves the model loaded — fix and retry with `./bapepper sync`.
+Any model argument is the exact configured `alias` — or an interactive menu picks one: `load`
+offers every configured alias; `unload` offers the loaded ones (exactly one loaded → no prompt;
+none loaded → `No loaded models.`). Every command fetches `/v1/models` first and validates the
+rows, so a broken catalog is caught before anything loads. Errors point at the likely cause: `401`
+(check `BASALT_API_KEY`), `403`, `409` (model busy); an unknown or wrong-state model name is
+rejected before the load/unload POST is sent (the catalog GET still happens).
 
-**OpenCode update (optional, after a confirmed load or on `sync`).** The client edits **this
-machine's** OpenCode config in place — no sibling checkout, nothing deployed:
-
-- **Merge:** every alias and context reported by `GET /v1/models` is merged into the provider
-  entry — a row without a context fails the sync closed. Unrelated models already in the provider
-  are preserved, and there are no synthetic context siblings. Each output budget is capped just
-  below its context window. The post-load offer runs against a fresh `/v1/models` fetch.
-- **Agents:** retargeted only to the **selected loaded alias** — the model named to `sync`, the
-  only loaded model when `sync` runs without one, or the model `load` just confirmed. JSON agents
-  in the config and markdown agents under `agents/` are listed numbered; comma-separated numbers
-  retarget the selected ones (their other settings and `#variant` suffixes are kept;
-  `agents/gmail.md`'s model guard sentence follows), or `none` for provider-only. A blank answer
-  or EOF skips the update.
-- **Config:** `<config dir>/opencode.json` — `--config-dir`, else `$XDG_CONFIG_HOME` or
-  `~/.config`, plus `opencode`. **Strict JSON only**: no `opencode.jsonc` next to it, no symlinks;
-  a missing file starts a fresh config; unrelated keys are preserved.
-- **Provider and endpoint:** `--provider` names the provider (default: the provider whose
-  `baseURL` already matches, else `basalt`); the endpoint is `$BASALT_URL/v1`. The endpoint refuses
-  user info, so **no credential is ever written into the config**.
-- **Confirm, backup, write:** `Apply OpenCode changes? [y/N]` — after confirming, files are
-  re-checked against what was reviewed (the live catalog is re-verified too), the originals are
-  copied into a fresh `opencode-backup-*` directory, and each file is replaced atomically with
-  rollback. `sync --dry-run` stops at the preview.
+**Confirmations.** `load` ends as soon as Basalt confirms: the reply must name the model with
+`status: "loaded"` and `loaded: true`, then the client prints `<alias>: loaded` and stops.
+`unload` likewise requires Basalt's matching confirmation (`unloaded` or `not loaded`). A
+mismatch is an error, not a silent success.
 
 ## Security
 
@@ -168,9 +147,7 @@ machine's** OpenCode config in place — no sibling checkout, nothing deployed:
   treat the port as LAN-facing: restrict it with firewall scope (private network only), a VPN, or
   Basalt's auth; or bind `127.0.0.1` in the config and reach the server through an SSH tunnel
   (`ssh -L 1235:127.0.0.1:1235 basalt-host`) with `BASALT_URL` at `http://127.0.0.1:1235`.
-- **Native auth is Basalt's own `--api-key`** — set the same value in `BASALT_API_KEY`. It is
-  **separate from any OpenCode credentials**: the endpoint written into the OpenCode config
-  carries no user info, so no key ever lands there.
+- **Native auth is Basalt's own `--api-key`** — set the same value in `BASALT_API_KEY`.
 - **The raw `/metrics` payload may be sensitive** — the old filtered proxy is gone and Basalt's
   metrics are unfiltered. Guard the server port as above. Details: [METRICS.md](../METRICS.md).
 - `./bapepper` never prints or writes the key; it sends it only as an `Authorization` header to
@@ -180,8 +157,8 @@ machine's** OpenCode config in place — no sibling checkout, nothing deployed:
 
 From the repo root: `python -m unittest -v` — standard library only, loopback test servers and
 temp files, no real Basalt or GPU. One test reads the tracked `./basalt_config.json` and pins the
-six-alias catalog end to end, including the provider-only idle `sync`. `test_convert_atomicchat`
-additionally needs the Basalt checkout and numpy and otherwise skips.
+six-alias catalog end to end. `test_convert_atomicchat` additionally needs the Basalt checkout
+and numpy and otherwise skips.
 
 ```sh
 curl http://127.0.0.1:1235/v1/models
@@ -200,7 +177,6 @@ curl http://127.0.0.1:1235/v1/models
 | `./bapepper list --json` printing an `offering` schema | Prints every `GET /v1/models` row as `{id, status, context_length}` |
 | `unload` parks Basalt and **stops the process** | Native unload: the model unloads, **Basalt keeps running**; load it again later |
 | Wrapper auto-appends `--vision dynamic` | Nothing auto-appends it: the flag goes on the serve line when you want dynamic vision, else the config decides |
-| OpenCode context aliases `<alias>-64k` etc. | Every configured alias is merged as-is, each with its own context — no synthetic siblings; agents retarget only to the selected loaded alias |
 | Filtered, 0.5 s-cached, unauthenticated `GET /metrics` snapshot on 8766 | Basalt's **raw** `GET /metrics` on the server port — `Accept: application/json`, auth if configured; old consumers (HybridEye) need a separate change |
 
 Field-by-field metrics changes: [METRICS.md](../METRICS.md).

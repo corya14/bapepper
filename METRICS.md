@@ -15,8 +15,8 @@ Accept: application/json
   `basalt_config.json` (default example: `1235`). With `server.host` on loopback, use an SSH
   tunnel (`ssh -L 1235:127.0.0.1:1235 basalt-host`) or bind the LAN behind a firewall.
 - **Send `Accept: application/json`.**
-- **Authenticated when Basalt runs with its own `--api-key`** — separate from any OpenCode
-  credentials; the same value goes into `BASALT_API_KEY` for the `bapepper` client:
+- **Authenticated when Basalt runs with its own `--api-key`** — the same value goes into
+  `BASALT_API_KEY` for the `bapepper` client:
 
   ```sh
   curl -H 'Accept: application/json' http://127.0.0.1:1235/metrics

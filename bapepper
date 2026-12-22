@@ -4,7 +4,6 @@ import argparse
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import json
 import os
-from pathlib import Path
 import re
 import sys
 from urllib.parse import urlsplit
@@ -17,7 +16,6 @@ class Basalt:
         if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
                 or url.username is not None or url.path or re.search(r'[\s"\\`$;{}?#]', origin)):
             raise ValueError("BASALT_URL must be an HTTP(S) origin, e.g. http://box:1235")
-        self.endpoint = origin + "/v1"
         self.url = url
         self.headers = {"Accept": "application/json"}
         key = os.getenv("BASALT_API_KEY")
@@ -95,20 +93,6 @@ def select(models, command, name):
     return choices[int(answer) - 1]
 
 
-def catalog(models, selected):
-    if selected is not None and models.get(selected, {}).get("status", {}).get("value") != "loaded":
-        raise ValueError("Cannot verify loaded model.")
-    if not models:
-        raise ValueError("No configured models.")
-    sizes = {}
-    for alias, row in models.items():
-        size = row.get("context_length")
-        if not size:
-            raise ValueError(f"Cannot verify context for {alias}.")
-        sizes[alias] = size
-    return sizes
-
-
 def run(args):
     api = Basalt()
     models = api.models()
@@ -121,10 +105,6 @@ def run(args):
             width = max((len(row["id"]) for row in rows), default=0)
             for row in rows:
                 print(f"{row['id']:<{width}}  {row['status']:<10}  {row['context_length'] or '-'}")
-        return
-    if args.command == "sync" and args.model is None and not any(
-            row["status"]["value"] == "loaded" for row in models.values()):
-        sync_catalog(api, None, args, models)
         return
     name = select(models, args.command, args.model)
     if name is None:
@@ -140,29 +120,7 @@ def run(args):
         if (result.get("model") != name or result.get("status") != "loaded"
                 or result.get("loaded") is not True):
             raise ValueError("Basalt did not confirm load.")
-        print(f"{name}: loaded", flush=True)
-        if args.no_refresh:
-            return
-    try:
-        sync_catalog(api, name, args, api.models() if args.command == "load" else models)
-    except (OSError, HTTPException, ValueError, ImportError) as exc:
-        if args.command == "load":
-            raise ValueError(f"Load succeeded but OpenCode sync failed: {exc} "
-                             "Retry with './bapepper sync'; no unload was attempted.") from None
-        raise
-
-
-def sync_catalog(api, name, args, models):
-    sizes = catalog(models, name)
-
-    def verify():
-        if catalog(api.models(), name) != sizes:
-            raise ValueError("Model catalog changed during selection. Retry sync.")
-
-    # Also support python -I, which omits the script directory.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from opencode_models import sync
-    sync(api.endpoint, sizes, name, args, verify)
+        print(f"{name}: loaded")
 
 
 def main():
@@ -171,23 +129,15 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="Show model IDs, status and context lengths")
     listing.add_argument("--json", action="store_true")
-    for action in ("load", "unload", "sync"):
-        cmd = commands.add_parser(action, help={
-            "load": "Load a configured model and offer OpenCode sync",
-            "unload": "Unload a model without stopping Basalt",
-            "sync": "Offer all configured models to OpenCode without changing Basalt",
-        }[action])
+    for action, description in (
+        ("load", "Load a configured model"),
+        ("unload", "Unload a model without stopping Basalt"),
+    ):
+        cmd = commands.add_parser(action, help=description)
         cmd.add_argument("model", nargs="?", help="Exact Basalt model ID")
-        if action != "unload":
-            cmd.add_argument("--config-dir", type=Path)
-            cmd.add_argument("--provider", help="OpenCode provider ID")
-        if action == "load":
-            cmd.add_argument("--no-refresh", action="store_true", help="Skip OpenCode sync")
-        if action == "sync":
-            cmd.add_argument("--dry-run", action="store_true")
     try:
         run(parser.parse_args())
-    except (OSError, HTTPException, ValueError, ImportError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         print(f"bapepper: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
